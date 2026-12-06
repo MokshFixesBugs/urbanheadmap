@@ -31,8 +31,11 @@ export default function HotspotMarkers({ hotspots }) {
               </div>
               <div>Zone: <span style={{ color: 'var(--accent)' }}>{h.zone}</span></div>
               <div>LST:  <span style={{ color: 'var(--heat1)' }}>{h.lst}°C</span></div>
-              <div style={{ marginTop: 4, fontSize: 10, color: 'var(--dim)' }}>
-                {h.lat.toFixed(4)}, {h.lng.toFixed(4)}
+              <div style={{ marginTop: 4, color: 'var(--dim)' }}>
+                LAT: {h.lat.toFixed(4)}
+              </div>
+              <div style={{ color: 'var(--dim)' }}>
+                LNG: {h.lng.toFixed(4)}
               </div>
             </div>
           </Popup>

@@ -1,6 +1,6 @@
 import { useEffect, useState, Suspense, lazy } from 'react'
 import { useSearchParams, useNavigate }         from 'react-router-dom'
-import { analyzeCity, getCityTrend }            from '../api/uhiService'
+import { analyzeCity, getCityTrend, getGeminiSuggestions } from '../api/uhiService'
 import Loader              from '../components/Loader'
 import SeverityBanner      from '../components/SeverityBanner'
 import UHIStats            from '../components/UHIStats'
@@ -31,6 +31,11 @@ export default function Results() {
   const [showCompare, setShowCompare] = useState(false)
   const [linkCopied,  setLinkCopied]  = useState(false)   // ── NEW
 
+  // AI cooling advisory (shared with the thermal map hotspot popups)
+  const [suggestions, setSuggestions] = useState(null)
+  const [sugLoading,  setSugLoading]  = useState(false)
+  const [sugError,    setSugError]    = useState(null)
+
   const history = JSON.parse(localStorage.getItem('uhiHistory') || '[]')
 
   useEffect(() => {
@@ -40,6 +45,7 @@ export default function Results() {
 
   const fetchData = async () => {
     setLoading(true); setError(null)
+    setSuggestions(null)
     const [mainRes, trendRes] = await Promise.all([
       analyzeCity(city),
       getCityTrend(city),
@@ -48,6 +54,19 @@ export default function Results() {
     setData(mainRes)
     setTrend(trendRes?.trend || [])
     setLoading(false)
+
+    // Background enrichment: fetch AI advisories (location + reason) without
+    // blocking the dashboard, so the map popups get enriched shortly after load.
+    fetchSuggestions(mainRes)
+  }
+
+  const fetchSuggestions = async (payload = data) => {
+    if (!payload) return
+    setSugLoading(true); setSugError(null)
+    const res = await getGeminiSuggestions(city, payload)
+    setSugLoading(false)
+    if (res.error) { setSugError(res.message); return }
+    setSuggestions(res.suggestions)
   }
 
   // ── NEW: share handler ────────────────────────────────────────────────────
@@ -160,26 +179,44 @@ export default function Results() {
       {/* 1. Severity Banner */}
       <SeverityBanner intensity={data.uhi_intensity} />
 
-      {/* 2. Stats */}
-      <UHIStats data={data} />
+      {/* 2 + 3. Hero: stat cards (left) · thermal map (center) · stat cards (right) */}
+      <div className="hero-grid" style={{
+        display: 'grid',
+        gridTemplateColumns: 'minmax(180px, 1fr) minmax(0, 2fr) minmax(180px, 1fr)',
+        gap: 20,
+        marginBottom: 24,
+        alignItems: 'stretch',
+      }}>
+        {/* Left stat column */}
+        <UHIStats data={data} only={['UHI INTENSITY', 'PEAK LST']} />
 
-      {/* 3. Heat Map */}
-      <Suspense fallback={
-        <div className="panel" style={{ height: 500, display: 'flex',
-          alignItems: 'center', justifyContent: 'center',
-          fontFamily: 'Share Tech Mono', color: 'var(--dim)' }}>
-          Loading map...
-        </div>
-      }>
-        <HeatMap
-          lat={data.lat} lng={data.lng}
-          tileUrls={data.tile_urls}
-          hotspots={data.hotspots}
-        />
-      </Suspense>
+        {/* Center: thermal map */}
+        <Suspense fallback={
+          <div className="panel" style={{ height: 500, display: 'flex',
+            alignItems: 'center', justifyContent: 'center',
+            fontFamily: 'Share Tech Mono', color: 'var(--dim)' }}>
+            Loading map...
+          </div>
+        }>
+          <HeatMap
+            lat={data.lat} lng={data.lng}
+            tileUrls={data.tile_urls}
+            hotspots={data.hotspots}
+            advisories={suggestions?.hotspot_advisories || []}
+          />
+        </Suspense>
+
+        {/* Right stat column */}
+        <UHIStats data={data} only={['AVG NDVI', 'HOTSPOT ZONES']} />
+      </div>
 
       {/* AI Cooling Advisory */}
-      <GeminiSuggestions city={city} data={data} />
+      <GeminiSuggestions
+        suggestions={suggestions}
+        loading={sugLoading}
+        error={sugError}
+        onGenerate={() => fetchSuggestions(data)}
+      />
 
       {/* 4 + 5. Zone + Trend side by side on desktop */}
       <div style={{

@@ -17,7 +17,11 @@ function StatCard({ label, value, unit, color, tooltip }) {
   }, [value])
 
   return (
-    <div className="panel" style={{ padding: 24, textAlign: 'center', position: 'relative' }}
+    <div className="panel" style={{
+      padding: 24, textAlign: 'center', position: 'relative',
+      flex: 1, display: 'flex', flexDirection: 'column',
+      justifyContent: 'center',
+    }}
       title={tooltip}>
       <div style={{
         fontFamily: 'Share Tech Mono', fontSize: 11,
@@ -36,7 +40,7 @@ function StatCard({ label, value, unit, color, tooltip }) {
   )
 }
 
-export default function UHIStats({ data }) {
+export default function UHIStats({ data, only }) {
   const intensity = data?.uhi_intensity ?? 0
 
   const color = intensity > 5 ? 'var(--heat1)'
@@ -74,13 +78,15 @@ export default function UHIStats({ data }) {
     },
   ]
 
+  const shown = only?.length ? cards.filter(c => only.includes(c.label)) : cards
+
   return (
-    <div style={{
-      display: 'grid',
-      gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-      gap: 16, marginBottom: 24,
+    <div className="uhistats-stack" style={{
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 16,
     }}>
-      {cards.map(c => <StatCard key={c.label} {...c} />)}
+      {shown.map(c => <StatCard key={c.label} {...c} />)}
     </div>
   )
 }

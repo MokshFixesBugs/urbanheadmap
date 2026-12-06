@@ -53,3 +53,35 @@ def get_city_bbox(city_name: str):
         raise Exception("Geocoder timed out. Try again.")
     except GeocoderServiceError as e:
         raise Exception(f"Geocoder service error: {str(e)}")
+
+
+def reverse_geocode(lat: float, lng: float):
+    """
+    Convert a (lat, lng) point into a short human-readable place name
+    (neighbourhood / suburb / city). Returns None if it cannot be resolved.
+    """
+    geolocator = Nominatim(user_agent="uhi_detector_app")
+
+    try:
+        location = geolocator.reverse(
+            (lat, lng), exactly_one=True, timeout=10,
+            zoom=14, addressdetails=True
+        )
+        if not location:
+            return None
+
+        addr = location.raw.get("address", {}) if hasattr(location, "raw") else {}
+
+        # Prefer the most local name available
+        for key in ("suburb", "neighbourhood", "quarter", "city_district",
+                    "village", "town", "hamlet", "city", "county", "state"):
+            if addr.get(key):
+                return addr[key]
+
+        # Fallback to the first segment of the full address
+        if location.address:
+            return location.address.split(",")[0].strip()
+        return None
+
+    except (GeocoderTimedOut, GeocoderServiceError):
+        return None

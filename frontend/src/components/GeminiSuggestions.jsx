@@ -1,6 +1,3 @@
-import { useState } from 'react'
-import { getGeminiSuggestions } from '../api/uhiService'
-
 const RISK_COLOR = {
   LOW:      { bg: '#1e6a90', fg: '#b6e3f4' },
   MODERATE: { bg: '#c48a1a', fg: '#fde9b6' },
@@ -8,19 +5,7 @@ const RISK_COLOR = {
   CRITICAL: { bg: '#a83a1a', fg: '#ffb6a8' },
 }
 
-export default function GeminiSuggestions({ city, data }) {
-  const [suggestions, setSuggestions] = useState(null)
-  const [loading,     setLoading]     = useState(false)
-  const [error,       setError]       = useState(null)
-
-  const fetchSuggestions = async () => {
-    setLoading(true); setError(null)
-    const res = await getGeminiSuggestions(city, data)
-    setLoading(false)
-    if (res.error) { setError(res.message); return }
-    setSuggestions(res.suggestions)
-  }
-
+export default function GeminiSuggestions({ suggestions, loading, error, onGenerate }) {
   const s = suggestions
 
   return (
@@ -37,7 +22,7 @@ export default function GeminiSuggestions({ city, data }) {
           🤖 AI COOLING ADVISORY
         </div>
         <button
-          onClick={fetchSuggestions}
+          onClick={onGenerate}
           disabled={loading}
           className="btn-heat"
           style={{ padding: '8px 18px', fontSize: 12, opacity: loading ? 0.6 : 1 }}

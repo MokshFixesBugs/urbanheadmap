@@ -121,3 +121,13 @@ code, .mono { font-family: 'Share Tech Mono', monospace; }
   0%, 100% { opacity: 1; }
   50%       { opacity: 0.5; }
 }
+
+/* ── Responsive hero (stats + map side by side) ── */
+@media (max-width: 880px) {
+  .hero-grid {
+    grid-template-columns: 1fr !important;
+  }
+  .hero-grid .uhistats-stack {
+    flex-direction: row !important;
+  }
+}

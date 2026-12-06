@@ -1,12 +1,26 @@
 import { useState } from 'react'
 import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet'
 
-export default function HeatMap({ lat, lng, tileUrls, hotspots }) {
+export default function HeatMap({ lat, lng, tileUrls, hotspots, advisories }) {
   const [layer, setLayer] = useState('thermal')
 
   const tileUrl = layer === 'thermal'
     ? tileUrls?.lst_tile_url
     : tileUrls?.ndvi_tile_url
+
+  // Match each hotspot to its nearest AI advisory (by coordinates)
+  const advisoryFor = (h) => {
+    if (!advisories?.length) return null
+    let best = null, bestDist = Infinity
+    for (const a of advisories) {
+      const al = Number(a.latitude)
+      const ao = Number(a.longitude)
+      if (!Number.isFinite(al) || !Number.isFinite(ao)) continue
+      const d = (al - h.lat) ** 2 + (ao - h.lng) ** 2
+      if (d < bestDist) { bestDist = d; best = a }
+    }
+    return bestDist < 0.01 ? best : null
+  }
 
   return (
     <div className="panel" style={{ padding: 24, marginBottom: 24 }}>
@@ -63,28 +77,51 @@ export default function HeatMap({ lat, lng, tileUrls, hotspots }) {
           )}
 
           {/* Hotspot markers */}
-          {(hotspots || []).map((h, i) => (
-            <CircleMarker key={i}
-              center={[h.lat, h.lng]}
-              radius={12}
-              pathOptions={{
-                color: 'var(--heat1)', fillColor: '#ff2200',
-                fillOpacity: 0.6, weight: 2,
-              }}
-            >
-              <Popup>
-                <div style={{
-                  background: 'var(--panel)', color: 'var(--text)',
-                  fontFamily: 'Share Tech Mono', fontSize: 12, padding: 8,
-                }}>
-                  <div style={{ color: 'var(--heat2)', marginBottom: 4 }}>
-                    🔥 {h.zone}
+          {(hotspots || []).map((h, i) => {
+            const adv = advisoryFor(h)
+            return (
+              <CircleMarker key={i}
+                center={[h.lat, h.lng]}
+                radius={12}
+                pathOptions={{
+                  color: 'var(--heat1)', fillColor: '#ff2200',
+                  fillOpacity: 0.6, weight: 2,
+                }}
+              >
+                <Popup>
+                  <div style={{
+                    background: 'var(--panel)', color: 'var(--text)',
+                    fontFamily: 'Share Tech Mono', fontSize: 12, padding: 8,
+                    minWidth: 170,
+                  }}>
+                    <div style={{
+                      color: 'var(--heat2)', marginBottom: 6, fontWeight: 700,
+                    }}>
+                      🔥 {adv?.location || h.zone}
+                    </div>
+                    <div>Zone: <span style={{ color: 'var(--accent)' }}>{h.zone}</span></div>
+                    <div>LST: <span style={{ color: 'var(--heat1)' }}>{h.lst}°C</span></div>
+                    <div style={{ marginTop: 4, color: 'var(--dim)' }}>
+                      LAT: {h.lat.toFixed(4)}
+                    </div>
+                    <div style={{ color: 'var(--dim)' }}>
+                      LNG: {h.lng.toFixed(4)}
+                    </div>
+                    {adv?.reason && (
+                      <div style={{
+                        marginTop: 6, paddingTop: 6,
+                        borderTop: '1px solid var(--border)',
+                        color: 'var(--text)', fontSize: 11,
+                        lineHeight: 1.45, maxWidth: 220,
+                      }}>
+                        {adv.reason}
+                      </div>
+                    )}
                   </div>
-                  <div>LST: {h.lst}°C</div>
-                </div>
-              </Popup>
-            </CircleMarker>
-          ))}
+                </Popup>
+              </CircleMarker>
+            )
+          })}
         </MapContainer>
       </div>
 

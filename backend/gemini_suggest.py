@@ -1,8 +1,11 @@
 """Gemini-powered cooling suggestions for urban heat hotspots."""
 import json
 import os
+import time
 import urllib.request
 import urllib.error
+
+from geocoder import reverse_geocode
 
 
 def _load_env():
@@ -37,9 +40,13 @@ Return ONLY a JSON object with this exact structure (no markdown, no commentary)
   "summary": "one or two sentence overall assessment of the heat situation",
   "hotspot_advisories": [
     {
+      "location": "the exact place name provided for this hotspot",
+      "latitude": 19.0760,
+      "longitude": 72.8777,
       "zone": "zone or area name from the data",
       "temperature": "peak or mean LST in Celsius",
       "risk": "LOW | MODERATE | HIGH | CRITICAL",
+      "reason": "1-2 sentences explaining WHY this specific area is a heat hotspot (built-up density, impervious surfaces, sparse vegetation, industrial activity, urban geometry, etc.)",
       "immediate_actions": ["action 1", "action 2", "action 3"],
       "infrastructure": ["infrastructure measure 1", "infrastructure measure 2"],
       "policy": ["policy or planning recommendation 1", "policy or planning recommendation 2"]
@@ -49,7 +56,10 @@ Return ONLY a JSON object with this exact structure (no markdown, no commentary)
 }
 
 Rules:
-- Populate hotspot_advisories for each hotspot zone provided, prioritizing the hottest.
+- Populate hotspot_advisories for each hotspot provided, prioritizing the hottest.
+- For every hotspot, copy the exact "name", "lat" and "lng" values given in the data into
+  "location", "latitude" and "longitude". Never invent or guess coordinates or place names.
+- reason must explain the underlying urban-heat drivers for that specific area, not a generic statement.
 - immediate_actions are short-term, no-cost or low-cost steps residents and local admins can take today.
 - infrastructure are medium/long-term built-environment interventions (green roofs, cool pavements, water bodies, tree canopy, etc.).
 - policy are governance / zoning / planning recommendations.
@@ -57,9 +67,27 @@ Rules:
 - Keep each action concise (under 12 words)."""
 
 
+def _enrich_hotspots(hotspots):
+    """Attach a human-readable place name to each hotspot via reverse geocoding."""
+    enriched = []
+    for idx, h in enumerate(hotspots):
+        name = None
+        try:
+            name = reverse_geocode(h.get("lat"), h.get("lng"))
+        except Exception:
+            name = None
+        if not name:
+            name = f"{h.get('zone', 'Unknown')} area"
+        enriched.append({**h, "name": name})
+        # Pace requests to respect the Nominatim usage policy (max ~1 req/s)
+        if idx < len(hotspots) - 1:
+            time.sleep(1.1)
+    return enriched
+
+
 def _build_user_prompt(city_name, data):
     """Construct a compact data summary for Gemini."""
-    hotspots = data.get("hotspots", [])[:8]
+    hotspots = _enrich_hotspots(data.get("hotspots", [])[:8])
     zone_stats = data.get("zone_stats", {})
     lines = [
         f"City: {city_name}",
@@ -74,11 +102,11 @@ def _build_user_prompt(city_name, data):
     for z, v in zone_stats.items():
         lines.append(f"  {z}: LST={v.get('lst')}C, NDVI={v.get('ndvi')}")
     lines.append("")
-    lines.append("Hotspots (lat, lng, zone, LST):")
+    lines.append("Hotspots (name, lat, lng, zone, LST) — use these exact values:")
     for h in hotspots:
         lines.append(
-            f"  [{h.get('zone','?')}] lat={h.get('lat'):.4f}, "
-            f"lng={h.get('lng'):.4f}, LST={h.get('lst')}C"
+            f"  name=\"{h.get('name')}\", lat={h.get('lat'):.4f}, "
+            f"lng={h.get('lng'):.4f}, zone={h.get('zone','?')}, LST={h.get('lst')}C"
         )
     return "\n".join(str(l) for l in lines)
 

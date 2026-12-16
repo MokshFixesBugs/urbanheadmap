@@ -353,6 +353,13 @@ class HealthResponse(BaseModel):
     cache: dict[str, Any]
 
 
+class ProviderResourceLink(BaseModel):
+    label: str
+    url: str
+    kind: Literal["console", "docs"]
+    description: str
+
+
 class ApiKeySlotStatus(BaseModel):
     id: str
     env_var: str
@@ -368,6 +375,8 @@ class ApiKeySlotStatus(BaseModel):
     source: Literal["env_file", "environment", "unset"]
     used_by: list[str]
     docs_url: Optional[str] = None
+    docs_label: Optional[str] = None
+    guide_url: Optional[str] = None
 
 
 class KeylessServiceInfo(BaseModel):
@@ -376,6 +385,7 @@ class KeylessServiceInfo(BaseModel):
     provider: str
     purpose: str
     requires_key: Literal[False] = False
+    docs_url: Optional[str] = None
 
 
 class ServiceReadinessSummary(BaseModel):
@@ -402,6 +412,7 @@ class ApiKeysStatusResponse(BaseModel):
     recommended_gemini_models: list[str]
     keys: list[ApiKeySlotStatus]
     keyless_services: list[KeylessServiceInfo]
+    provider_links: dict[str, list[ProviderResourceLink]] = Field(default_factory=dict)
     summary: ServiceReadinessSummary
 
 

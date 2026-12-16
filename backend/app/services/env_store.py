@@ -48,6 +48,8 @@ class KeySlotSpec:
     masked: bool
     used_by: tuple[str, ...]
     docs_url: Optional[str] = None
+    docs_label: Optional[str] = None
+    guide_url: Optional[str] = None
     default_value: str = ""
 
 
@@ -64,6 +66,8 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         masked=True,
         used_by=("/api/suggest", "/api/export/pdf"),
         docs_url="https://aistudio.google.com/apikey",
+        docs_label="Google AI Studio",
+        guide_url="https://ai.google.dev/gemini-api/docs/api-key",
     ),
     KeySlotSpec(
         id="gemini_fallback_api_key",
@@ -77,6 +81,8 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         masked=True,
         used_by=("/api/suggest", "/api/export/pdf"),
         docs_url="https://aistudio.google.com/apikey",
+        docs_label="Create Backup Key",
+        guide_url="https://ai.google.dev/gemini-api/docs/api-key",
     ),
     KeySlotSpec(
         id="gemini_model",
@@ -89,6 +95,8 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         secret=False,
         masked=False,
         used_by=("/api/suggest", "/api/export/pdf"),
+        docs_url="https://ai.google.dev/gemini-api/docs/models",
+        docs_label="Model Catalog",
         default_value=DEFAULT_GEMINI_MODEL,
     ),
     KeySlotSpec(
@@ -102,6 +110,8 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         secret=False,
         masked=False,
         used_by=("/api/suggest", "/api/export/pdf"),
+        docs_url="https://ai.google.dev/gemini-api/docs/models",
+        docs_label="Model Catalog",
         default_value=DEFAULT_GEMINI_FALLBACK_MODEL,
     ),
     KeySlotSpec(
@@ -115,7 +125,9 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         secret=False,
         masked=True,
         used_by=("/api/analyze", "/api/analyze/stream", "/api/trend", "/api/seasonal", "/api/inspect"),
-        docs_url="https://console.cloud.google.com/earth-engine",
+        docs_url="https://console.cloud.google.com/earth-engine/configuration",
+        docs_label="Register GEE Project",
+        guide_url="https://developers.google.com/earth-engine/guides/access",
     ),
     KeySlotSpec(
         id="gee_fallback_project",
@@ -128,11 +140,56 @@ KEY_SPECS: tuple[KeySlotSpec, ...] = (
         secret=False,
         masked=True,
         used_by=("/api/analyze", "/api/analyze/stream", "/api/trend", "/api/seasonal", "/api/inspect"),
-        docs_url="https://console.cloud.google.com/earth-engine",
+        docs_url="https://console.cloud.google.com/earth-engine/configuration",
+        docs_label="Add Backup Project",
+        guide_url="https://developers.google.com/earth-engine/guides/access",
     ),
 )
 
 _SPECS_BY_ID: dict[str, KeySlotSpec] = {s.id: s for s in KEY_SPECS}
+
+PROVIDER_LINKS: dict[str, list[dict[str, str]]] = {
+    "gemini": [
+        {
+            "label": "Get Gemini API Key",
+            "url": "https://aistudio.google.com/apikey",
+            "kind": "console",
+            "description": "Create primary & fallback keys in Google AI Studio",
+        },
+        {
+            "label": "API Key Guide",
+            "url": "https://ai.google.dev/gemini-api/docs/api-key",
+            "kind": "docs",
+            "description": "Official Gemini API key setup & billing limits",
+        },
+        {
+            "label": "Model Catalog",
+            "url": "https://ai.google.dev/gemini-api/docs/models",
+            "kind": "docs",
+            "description": "Browse available Gemini model IDs",
+        },
+    ],
+    "gee": [
+        {
+            "label": "Register GEE Project",
+            "url": "https://console.cloud.google.com/earth-engine/configuration",
+            "kind": "console",
+            "description": "Create or register a Google Cloud Project for Earth Engine",
+        },
+        {
+            "label": "Setup Guide",
+            "url": "https://developers.google.com/earth-engine/guides/access",
+            "kind": "docs",
+            "description": "Non-commercial & commercial Earth Engine registration steps",
+        },
+        {
+            "label": "Auth CLI Docs",
+            "url": "https://developers.google.com/earth-engine/guides/auth",
+            "kind": "docs",
+            "description": "Authenticate local host via earthengine authenticate",
+        },
+    ],
+}
 
 KEYLESS_SERVICES: tuple[dict[str, Any], ...] = (
     {
@@ -141,6 +198,7 @@ KEYLESS_SERVICES: tuple[dict[str, Any], ...] = (
         "provider": "api.open-meteo.com",
         "purpose": "Live 2m ambient temperature, NOAA Heat Index & 7-day forecast",
         "requires_key": False,
+        "docs_url": "https://open-meteo.com/en/docs",
     },
     {
         "id": "osm_nominatim",
@@ -148,6 +206,7 @@ KEYLESS_SERVICES: tuple[dict[str, Any], ...] = (
         "provider": "nominatim.openstreetmap.org",
         "purpose": "Worldwide city search autocomplete & hotspot reverse geocoding",
         "requires_key": False,
+        "docs_url": "https://nominatim.org/release-docs/latest/api/Overview/",
     },
     {
         "id": "basemap_tiles",
@@ -155,6 +214,7 @@ KEYLESS_SERVICES: tuple[dict[str, Any], ...] = (
         "provider": "Esri / OpenStreetMap",
         "purpose": "Interactive dark/satellite/street map layers & PDF overview map",
         "requires_key": False,
+        "docs_url": "https://operations.osmfoundation.org/policies/tiles/",
     },
 )
 
@@ -339,6 +399,8 @@ def get_keys_status_snapshot(
                 "source": source,
                 "used_by": list(spec.used_by),
                 "docs_url": spec.docs_url,
+                "docs_label": spec.docs_label,
+                "guide_url": spec.guide_url,
             }
         )
 
@@ -357,6 +419,10 @@ def get_keys_status_snapshot(
         "recommended_gemini_models": list(RECOMMENDED_GEMINI_MODELS),
         "keys": slots,
         "keyless_services": [dict(item) for item in KEYLESS_SERVICES],
+        "provider_links": {
+            k: [dict(link) for link in v]
+            for k, v in PROVIDER_LINKS.items()
+        },
         "summary": {
             "gemini_configured": gemini_primary or gemini_fallback,
             "gemini_primary_configured": gemini_primary,

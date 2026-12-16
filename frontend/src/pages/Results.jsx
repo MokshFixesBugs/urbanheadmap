@@ -1,75 +1,110 @@
-import { useEffect, useState, Suspense, lazy } from 'react'
-import { useSearchParams, useNavigate }         from 'react-router-dom'
-import { analyzeCity, getCityTrend, getGeminiSuggestions } from '../api/uhiService'
-import Loader              from '../components/Loader'
-import SeverityBanner      from '../components/SeverityBanner'
-import UHIStats            from '../components/UHIStats'
-import ZoneChart           from '../components/ZoneChart'
-import TrendChart          from '../components/TrendChart'
-import NDVIScatter         from '../components/NDVIScatter'
-import LandCoverPie        from '../components/LandCoverPie'
-import MitigationCards     from '../components/MitigationCards'
+import { useEffect, useState, Suspense, lazy, useCallback } from 'react'
+import { useSearchParams, useNavigate } from 'react-router-dom'
+import { analyzeCityStream, getCityTrend, getGeminiSuggestions } from '../api/uhiService'
+import Loader from '../components/Loader'
+import ProvenanceBar from '../components/ProvenanceBar'
+import WeatherStressBar from '../components/WeatherStressBar'
+import SeverityBanner from '../components/SeverityBanner'
+import UHIStats from '../components/UHIStats'
+import ZoneChart from '../components/ZoneChart'
+import TrendChart from '../components/TrendChart'
+import NDVIScatter from '../components/NDVIScatter'
+import LandCoverPie from '../components/LandCoverPie'
+import MitigationCards from '../components/MitigationCards'
 import MitigationSimulator from '../components/MitigationSimulator'
-import BeforeAfterSlider   from '../components/BeforeAfterSlider'
-import CityComparison      from '../components/CityComparison'
-import GeminiSuggestions   from '../components/GeminiSuggestions'
-import PDFExportButton     from '../components/PDFExportButton'      // ── NEW
-import SeasonalComparison  from '../components/SeasonalComparison'   // ── NEW
-import { buildAndCopyShareLink } from '../utils/shareLink'           // ── NEW
+import BeforeAfterSlider from '../components/BeforeAfterSlider'
+import CityComparison from '../components/CityComparison'
+import GeminiSuggestions from '../components/GeminiSuggestions'
+import PDFExportButton from '../components/PDFExportButton'
+import SeasonalComparison from '../components/SeasonalComparison'
+import { buildAndCopyShareLink } from '../utils/shareLink'
 
 const HeatMap = lazy(() => import('../components/HeatMap'))
 
 export default function Results() {
   const [searchParams] = useSearchParams()
-  const navigate       = useNavigate()
-  const city           = searchParams.get('city') || ''
+  const navigate = useNavigate()
+  const city = searchParams.get('city') || ''
 
-  const [data,        setData]        = useState(null)
-  const [trend,       setTrend]       = useState(null)
-  const [loading,     setLoading]     = useState(true)
-  const [error,       setError]       = useState(null)
+  const [data, setData] = useState(null)
+  const [trendMeta, setTrendMeta] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [progress, setProgress] = useState({ percent: 15, message: 'Initializing telemetry...' })
+  const [error, setError] = useState(null)
   const [showCompare, setShowCompare] = useState(false)
-  const [linkCopied,  setLinkCopied]  = useState(false)   // ── NEW
+  const [linkCopied, setLinkCopied] = useState(false)
 
-  // AI cooling advisory (shared with the thermal map hotspot popups)
   const [suggestions, setSuggestions] = useState(null)
-  const [sugLoading,  setSugLoading]  = useState(false)
-  const [sugError,    setSugError]    = useState(null)
+  const [advisoryMeta, setAdvisoryMeta] = useState({ source: null, model: null })
+  const [sugLoading, setSugLoading] = useState(false)
+  const [sugError, setSugError] = useState(null)
 
   const history = JSON.parse(localStorage.getItem('uhiHistory') || '[]')
 
-  useEffect(() => {
-    if (!city) { navigate('/'); return }
-    fetchData()
-  }, [city])
-
-  const fetchData = async () => {
-    setLoading(true); setError(null)
-    setSuggestions(null)
-    const [mainRes, trendRes] = await Promise.all([
-      analyzeCity(city),
-      getCityTrend(city),
-    ])
-    if (mainRes.error) { setError(mainRes.message); setLoading(false); return }
-    setData(mainRes)
-    setTrend(trendRes?.trend || [])
-    setLoading(false)
-
-    // Background enrichment: fetch AI advisories (location + reason) without
-    // blocking the dashboard, so the map popups get enriched shortly after load.
-    fetchSuggestions(mainRes)
-  }
-
-  const fetchSuggestions = async (payload = data) => {
+  const fetchSuggestions = useCallback(async (payload, cityName) => {
     if (!payload) return
-    setSugLoading(true); setSugError(null)
-    const res = await getGeminiSuggestions(city, payload)
+    setSugLoading(true)
+    setSugError(null)
+    const res = await getGeminiSuggestions(cityName, payload)
     setSugLoading(false)
-    if (res.error) { setSugError(res.message); return }
+    if (res.error) {
+      setSugError(res.message)
+      return
+    }
     setSuggestions(res.suggestions)
+    setAdvisoryMeta({ source: res.source, model: res.model })
+  }, [])
+
+  const runLoadDashboard = useCallback(async (targetCity, cancelledRef) => {
+    const [mainRes, trendRes] = await Promise.all([
+      analyzeCityStream(targetCity, (p) => {
+        if (!cancelledRef?.current) {
+          setProgress({ percent: p.percent || 50, message: p.message || 'Processing...' })
+        }
+      }),
+      getCityTrend(targetCity),
+    ])
+
+    if (cancelledRef?.current) return
+    if (mainRes.error) {
+      setError(mainRes.message)
+      setLoading(false)
+      return
+    }
+
+    setData(mainRes)
+    setTrendMeta(trendRes && !trendRes.error ? trendRes : null)
+    setLoading(false)
+    fetchSuggestions(mainRes, targetCity)
+  }, [fetchSuggestions])
+
+  const retryLoad = () => {
+    setLoading(true)
+    setError(null)
+    setSuggestions(null)
+    setProgress({ percent: 12, message: `Connecting to Earth-Observation pipeline for ${city}...` })
+    runLoadDashboard(city, { current: false })
   }
 
-  // ── NEW: share handler ────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!city) {
+      navigate('/')
+      return
+    }
+    const cancelledRef = { current: false }
+    const timer = setTimeout(() => {
+      setLoading(true)
+      setError(null)
+      setSuggestions(null)
+      setProgress({ percent: 12, message: `Connecting to Earth-Observation pipeline for ${city}...` })
+      runLoadDashboard(city, cancelledRef)
+    }, 0)
+    return () => {
+      cancelledRef.current = true
+      clearTimeout(timer)
+    }
+  }, [city, navigate, runLoadDashboard])
+
   const handleShare = async () => {
     const { copied } = await buildAndCopyShareLink(city)
     if (copied) {
@@ -78,194 +113,178 @@ export default function Results() {
     }
   }
 
-  if (loading) return <Loader />
+  if (loading) return <Loader percent={progress.percent} message={progress.message} city={city} />
 
-  if (error) return (
-    <div style={{
-      minHeight: '100vh', display: 'flex',
-      alignItems: 'center', justifyContent: 'center',
-      flexDirection: 'column', gap: 20, padding: 40,
-    }}>
-      <div style={{ fontSize: 48 }}>🛰️</div>
+  if (error) {
+    return (
       <div style={{
-        fontFamily: 'Orbitron', fontSize: 18,
-        color: 'var(--heat1)', letterSpacing: 2,
+        minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+        flexDirection: 'column', gap: 18, padding: 40,
       }}>
-        ANALYSIS FAILED
+        <div style={{ fontSize: 48 }}>🛰️</div>
+        <div style={{ fontFamily: 'Orbitron', fontSize: 18, color: 'var(--danger)', letterSpacing: 2 }}>
+          ANALYSIS FAILED
+        </div>
+        <div style={{ fontFamily: 'Share Tech Mono', fontSize: 13, color: 'var(--dim)', textAlign: 'center', maxWidth: 440 }}>
+          {error}
+        </div>
+        <div style={{ display: 'flex', gap: 12 }}>
+          <button type="button" onClick={retryLoad} className="btn-heat">RETRY</button>
+          <button type="button" onClick={() => navigate('/')} className="btn-accent">
+            ← SEARCH ANOTHER CITY
+          </button>
+        </div>
       </div>
-      <div style={{
-        fontFamily: 'Share Tech Mono', fontSize: 13,
-        color: 'var(--dim)', textAlign: 'center', maxWidth: 400,
-      }}>
-        {error}
-      </div>
-      <div style={{ display: 'flex', gap: 12 }}>
-        <button onClick={fetchData} className="btn-heat">RETRY</button>
-        <button onClick={() => navigate('/')} className="btn-accent">
-          ← SEARCH ANOTHER CITY
-        </button>
-      </div>
-    </div>
-  )
+    )
+  }
 
   return (
-    // ── NEW: id="results-root" added so PDFExportButton can target this div
-    <div id="results-root"
-      style={{ minHeight: '100vh', padding: '24px 20px',
-        maxWidth: 1100, margin: '0 auto' }}>
-
-      {/* Top bar */}
+    <div id="results-root" style={{ minHeight: '100vh', padding: '22px 20px', maxWidth: 1180, margin: '0 auto' }}>
+      {/* Top Bar */}
       <div style={{
-        display: 'flex', alignItems: 'center',
-        justifyContent: 'space-between', marginBottom: 24,
-        flexWrap: 'wrap', gap: 12,
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        marginBottom: 18, flexWrap: 'wrap', gap: 12,
       }}>
-        <button onClick={() => navigate('/')} className="btn-accent">
+        <button type="button" onClick={() => navigate('/')} className="btn-accent no-print">
           ← SEARCH ANOTHER CITY
         </button>
 
-        <div style={{
-          fontFamily: 'Orbitron', fontSize: 20, fontWeight: 700,
-          color: 'var(--text)', letterSpacing: 2,
-        }}>
-          {city.toUpperCase()}
+        <div style={{ textAlign: 'center' }}>
+          <div style={{ fontFamily: 'Orbitron', fontSize: 20, fontWeight: 700, color: 'var(--text-bright)', letterSpacing: 2 }}>
+            {city.toUpperCase()}
+          </div>
+          <div style={{ fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--dim)' }}>
+            {data.city}
+          </div>
         </div>
 
-        {/* ── NEW: action buttons row ─────────────────────────────────────── */}
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-
-          {/* Share button */}
-          <button
-            onClick={handleShare}
-            className="btn-accent"
-            style={{ padding: '10px 18px', fontSize: 13, display: 'flex',
-              alignItems: 'center', gap: 6 }}
-          >
-            {linkCopied ? '✅ LINK COPIED!' : '🔗 SHARE'}
+        <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" onClick={handleShare} className="btn-accent" style={{ padding: '8px 12px', fontSize: 10 }}>
+            {linkCopied ? '✅ COPIED' : '🔗 SHARE'}
           </button>
-
-          {/* PDF export */}
-          <PDFExportButton city={city} targetId="results-root" />
+          <PDFExportButton city={city} />
         </div>
 
-        {/* History chips */}
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
-          {history.filter(c => c !== city).slice(0, 4).map(c => (
-            <button key={c}
-              onClick={() => navigate(`/results?city=${encodeURIComponent(c)}`)}
-              style={{
-                background: 'transparent',
-                border: '1px solid var(--border)',
-                color: 'var(--dim)',
-                fontFamily: 'Share Tech Mono', fontSize: 10,
-                padding: '4px 10px', borderRadius: 20,
-                cursor: 'pointer', transition: 'all 0.2s',
-              }}
-              onMouseEnter={e => {
-                e.currentTarget.style.borderColor = 'var(--accent)'
-                e.currentTarget.style.color = 'var(--accent)'
-              }}
-              onMouseLeave={e => {
-                e.currentTarget.style.borderColor = 'var(--border)'
-                e.currentTarget.style.color = 'var(--dim)'
-              }}
-            >
-              {c}
-            </button>
-          ))}
-        </div>
+        {history.filter(c => c !== city).length > 0 && (
+          <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+            {history.filter(c => c !== city).slice(0, 4).map(c => (
+              <button
+                key={c}
+                type="button"
+                onClick={() => navigate(`/results?city=${encodeURIComponent(c)}`)}
+                style={{
+                  background: 'transparent', border: '1px solid var(--border)',
+                  color: 'var(--dim)', fontFamily: 'Share Tech Mono', fontSize: 10,
+                  padding: '4px 10px', borderRadius: 20, cursor: 'pointer',
+                }}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* 1. Severity Banner */}
+      {/* Data Provenance & Uncertainty Bar */}
+      <ProvenanceBar
+        provenance={data.provenance}
+        diurnal={data.diurnal}
+        population={data.population_exposure}
+      />
+
+      {/* Severity Banner */}
       <SeverityBanner intensity={data.uhi_intensity} />
 
-      {/* 2 + 3. Hero: stat cards (left) · thermal map (center) · stat cards (right) */}
+      {/* Live Ambient Weather & Heat Index */}
+      <WeatherStressBar weather={data.weather} urbanLst={data.urban_lst} />
+
+      {/* Hero Grid: Left KPIs + Multi-layer GIS Map + Right KPIs */}
       <div className="hero-grid" style={{
         display: 'grid',
-        gridTemplateColumns: 'minmax(180px, 1fr) minmax(0, 2fr) minmax(180px, 1fr)',
-        gap: 20,
+        gridTemplateColumns: 'minmax(175px, 1fr) minmax(0, 2.3fr) minmax(175px, 1fr)',
+        gap: 18,
         marginBottom: 24,
         alignItems: 'stretch',
       }}>
-        {/* Left stat column */}
-        <UHIStats data={data} only={['UHI INTENSITY', 'PEAK LST']} />
+        <UHIStats data={data} only={['UHI INTENSITY', 'NIGHT SUHI (MODIS)', 'PEAK LST']} />
 
-        {/* Center: thermal map */}
         <Suspense fallback={
-          <div className="panel" style={{ height: 500, display: 'flex',
-            alignItems: 'center', justifyContent: 'center',
-            fontFamily: 'Share Tech Mono', color: 'var(--dim)' }}>
-            Loading map...
+          <div className="panel" style={{
+            height: 500, display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontFamily: 'Share Tech Mono', color: 'var(--dim)',
+          }}>
+            Loading multi-layer thermal GIS...
           </div>
         }>
           <HeatMap
-            lat={data.lat} lng={data.lng}
+            city={city}
+            lat={data.lat}
+            lng={data.lng}
             tileUrls={data.tile_urls}
+            tileVis={data.tile_vis}
             hotspots={data.hotspots}
             advisories={suggestions?.hotspot_advisories || []}
           />
         </Suspense>
 
-        {/* Right stat column */}
-        <UHIStats data={data} only={['AVG NDVI', 'HOTSPOT ZONES']} />
+        <UHIStats data={data} only={['AVG NDVI', 'SURFACE ALBEDO', 'EXPOSED POP (>P90)']} />
       </div>
 
       {/* AI Cooling Advisory */}
       <GeminiSuggestions
         suggestions={suggestions}
+        source={advisoryMeta.source}
+        model={advisoryMeta.model}
         loading={sugLoading}
         error={sugError}
-        onGenerate={() => fetchSuggestions(data)}
+        onGenerate={() => fetchSuggestions(data, city)}
       />
 
-      {/* 4 + 5. Zone + Trend side by side on desktop */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
-        gap: 24,
-      }}>
-        <ZoneChart  zoneStats={data.zone_stats} />
-        <TrendChart trend={trend} />
+      {/* Zones + Multi-Year Trend */}
+      <div className="two-col-grid">
+        <ZoneChart zoneStats={data.zone_stats} />
+        <TrendChart trend={trendMeta?.trend || []} trendMeta={trendMeta} />
       </div>
 
-      {/* 6 + 7. Scatter + Pie side by side */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
-        gap: 24,
-      }}>
-        <NDVIScatter  scatter={data.scatter} />
+      {/* OLS Scatter + WorldCover Land Cover */}
+      <div className="two-col-grid">
+        <NDVIScatter scatter={data.scatter} regression={data.regression} />
         <LandCoverPie landCover={data.land_cover} cityName={city} />
       </div>
 
-      {/* ── NEW: 8. Seasonal Comparison ──────────────────────────────────── */}
+      {/* Climate-Regime Seasonal Comparison */}
       <SeasonalComparison city={city} />
 
-      {/* 9. Before/After Slider */}
+      {/* Real Dual-Layer Thermal Swipe */}
       <BeforeAfterSlider
         cityName={city}
-        uhiIntensity={data.uhi_intensity}
+        lat={data.lat}
+        lng={data.lng}
+        tileUrls={data.tile_urls}
+        tileVis={data.tile_vis}
       />
 
-      {/* 10. Mitigation Simulator */}
+      {/* Physics-Calibrated Mitigation Simulator */}
       <MitigationSimulator
         cityName={city}
         baseUHI={data.uhi_intensity}
+        builtUpAreaKm2={data.provenance?.built_up_area_km2 || 120}
+        avgNdvi={data.avg_ndvi}
+        humidityPct={data.weather?.relative_humidity_pct ?? 55}
       />
 
-      {/* 11. Mitigation Cards */}
-      <MitigationCards
-        strategies={data.mitigation?.strategies || []}
-      />
+      {/* Prioritized Mitigation Interventions */}
+      <MitigationCards strategies={data.mitigation?.strategies || []} />
 
-      {/* 12. City Comparison toggle */}
-      <div style={{ marginBottom: 24 }}>
+      {/* Multi-City Benchmark Toggle */}
+      <div className="no-print" style={{ marginBottom: 24 }}>
         <button
+          type="button"
           onClick={() => setShowCompare(v => !v)}
           className="btn-accent"
           style={{ width: '100%', padding: 14 }}
         >
-          {showCompare ? '▲ HIDE' : '▼ COMPARE WITH ANOTHER CITY'}
+          {showCompare ? '▲ HIDE CITY BENCHMARK' : '▼ COMPARE WITH ANOTHER CITY'}
         </button>
         {showCompare && (
           <div style={{ marginTop: 16 }}>
@@ -276,13 +295,11 @@ export default function Results() {
 
       {/* Footer */}
       <div style={{
-        textAlign: 'center', padding: '24px 0',
+        textAlign: 'center', padding: '20px 0',
         borderTop: '1px solid var(--border)',
-        fontFamily: 'Share Tech Mono', fontSize: 11,
-        color: 'var(--dim)',
+        fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--dim)',
       }}>
-        UHI Detector • Powered by Landsat 8 + Google Earth Engine •{' '}
-        Data: {new Date().getFullYear()}
+        Urban Heat Island Intelligence v2.0 • Landsat 8+9 C2 L2, ESA WorldCover, MODIS, GHSL &amp; Open-Meteo • {new Date().getFullYear()}
       </div>
     </div>
   )

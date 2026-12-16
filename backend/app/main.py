@@ -1,0 +1,120 @@
+"""FastAPI application factory with structured logging, rate limiting, and clean error handlers."""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import json
+import logging
+import time
+import uuid
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.util import get_remote_address
+
+from app import __version__
+from app.cache import get_cache
+from app.config import get_settings
+from app.routers import advisory, analysis, export, geocode, health, mitigation
+
+
+def _configure_logging() -> logging.Logger:
+    settings = get_settings()
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    logging.basicConfig(level=level, format="%(message)s")
+    return logging.getLogger("uhi.api")
+
+
+logger = _configure_logging()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    removed = get_cache().prune_expired()
+    logger.info(json.dumps({"event": "startup", "version": __version__, "pruned_cache_entries": removed}))
+    yield
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    limiter = Limiter(
+        key_func=get_remote_address,
+        default_limits=["120/minute"] if settings.rate_limit_enabled else [],
+        enabled=settings.rate_limit_enabled,
+    )
+
+    app = FastAPI(
+        title="Urban Heat Island (UHI) Intelligence API",
+        version=__version__,
+        description="Production Earth-Observation UHI analytics powered by Landsat 8+9, ESA WorldCover, MODIS, GHSL, Open-Meteo, and Gemini AI.",
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+        lifespan=lifespan,
+    )
+    app.state.limiter = limiter
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list(),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    if settings.rate_limit_enabled:
+        app.add_middleware(SlowAPIMiddleware)
+
+    @app.middleware("http")
+    async def structured_log_middleware(request: Request, call_next):
+        req_id = uuid.uuid4().hex[:10]
+        start = time.perf_counter()
+        response = await call_next(request)
+        dur_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        response.headers["X-Request-ID"] = req_id
+        logger.info(
+            json.dumps(
+                {
+                    "request_id": req_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": response.status_code,
+                    "duration_ms": dur_ms,
+                }
+            )
+        )
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(_request: Request, exc: HTTPException):
+        return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"error": "Invalid request parameters", "details": exc.errors()},
+        )
+
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limit_handler(_request: Request, _exc: RateLimitExceeded):
+        return JSONResponse(status_code=429, content={"error": "Rate limit exceeded. Please slow down."})
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Request, exc: Exception):
+        logger.exception("Unhandled server error: %s", exc)
+        return JSONResponse(status_code=500, content={"error": "Internal server error. Check server logs for details."})
+
+    app.include_router(health.router)
+    app.include_router(geocode.router)
+    app.include_router(analysis.router)
+    app.include_router(mitigation.router)
+    app.include_router(advisory.router)
+    app.include_router(export.router)
+
+    return app
+
+
+app = create_app()

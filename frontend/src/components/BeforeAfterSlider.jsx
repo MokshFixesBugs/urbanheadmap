@@ -1,142 +1,135 @@
 import { useState, useRef } from 'react'
+import { MapContainer, TileLayer } from 'react-leaflet'
 
-export default function BeforeAfterSlider({ cityName, uhiIntensity }) {
+const DARK_BASE = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'
+
+export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVis }) {
   const [sliderPos, setSliderPos] = useState(50)
   const containerRef = useRef(null)
   const dragging = useRef(false)
 
-  const handleMouseDown = () => { dragging.current = true }
-  const handleMouseUp   = () => { dragging.current = false }
+  const beforeUrl = tileUrls?.before_tile_url
+  const afterUrl = tileUrls?.after_tile_url || tileUrls?.lst_tile_url
+  const beforePeriod = tileVis?.before_period || '2015–2017'
+  const afterPeriod = tileVis?.after_period || 'Current'
+  const baselineLst = tileVis?.baseline_lst
+  const currentLst = tileVis?.current_lst
+  const delta = tileVis?.decade_delta_c
 
-  const handleMouseMove = (e) => {
-    if (!dragging.current || !containerRef.current) return
-    const rect = containerRef.current.getBoundingClientRect()
-    const pct  = ((e.clientX - rect.left) / rect.width) * 100
-    setSliderPos(Math.min(Math.max(pct, 5), 95))
-  }
-
-  const handleTouchMove = (e) => {
+  const updatePct = (clientX) => {
     if (!containerRef.current) return
     const rect = containerRef.current.getBoundingClientRect()
-    const pct  = ((e.touches[0].clientX - rect.left) / rect.width) * 100
+    const pct = ((clientX - rect.left) / rect.width) * 100
     setSliderPos(Math.min(Math.max(pct, 5), 95))
   }
 
   return (
     <div className="panel" style={{ padding: 24, marginBottom: 24 }}>
-      <div style={{
-        fontFamily: 'Orbitron', fontSize: 13, color: 'var(--accent)',
-        letterSpacing: 2, marginBottom: 8,
-      }}>
-        ⏱️ BEFORE / AFTER COMPARISON
-      </div>
-      <div style={{
-        fontFamily: 'Share Tech Mono', fontSize: 11,
-        color: 'var(--dim)', marginBottom: 16,
-      }}>
-        Drag the slider to compare 2015 vs 2024 thermal signature
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 8 }}>
+        <div style={{ fontFamily: 'Orbitron', fontSize: 13, color: 'var(--accent)', letterSpacing: 1.5 }}>
+          ⏱️ MULTI-DECADE THERMAL SWIPE ({beforePeriod} vs {afterPeriod})
+        </div>
+        {delta != null && (
+          <span style={{
+            fontFamily: 'Share Tech Mono', fontSize: 11,
+            color: delta >= 0 ? 'var(--heat2)' : 'var(--cool2)',
+            border: `1px solid ${delta >= 0 ? 'var(--heat2)' : 'var(--cool2)'}`,
+            padding: '3px 10px', borderRadius: 12,
+          }}>
+            Urban Mean Δ: {delta > 0 ? '+' : ''}{delta}°C ({baselineLst}°C → {currentLst}°C)
+          </span>
+        )}
       </div>
 
-      {/* Slider container */}
+      <div style={{ fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--dim)', marginBottom: 14 }}>
+        Drag the vertical divider to compare {cityName} baseline ({beforePeriod}) and current ({afterPeriod}) Landsat LST on an identical color stretch
+      </div>
+
       <div
         ref={containerRef}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-        onTouchMove={handleTouchMove}
+        onMouseDown={(e) => { dragging.current = true; updatePct(e.clientX) }}
+        onMouseMove={(e) => { if (dragging.current) updatePct(e.clientX) }}
+        onMouseUp={() => { dragging.current = false }}
+        onMouseLeave={() => { dragging.current = false }}
+        onTouchStart={(e) => { dragging.current = true; updatePct(e.touches[0].clientX) }}
+        onTouchMove={(e) => { if (dragging.current) updatePct(e.touches[0].clientX) }}
+        onTouchEnd={() => { dragging.current = false }}
         style={{
-          position: 'relative', height: 300,
-          borderRadius: 4, overflow: 'hidden',
-          cursor: 'ew-resize', userSelect: 'none',
+          position: 'relative', height: 320, borderRadius: 6, overflow: 'hidden',
+          border: '1px solid var(--border)', cursor: 'ew-resize', userSelect: 'none',
         }}
       >
-        {/* 2015 side — cooler */}
-        <div style={{
-          position: 'absolute', inset: 0,
-          background: 'linear-gradient(135deg, #001830, #003060, #0060a0, #00aaff)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-        }}>
-          <div style={{
-            fontFamily: 'Orbitron', fontSize: 40, fontWeight: 900,
-            color: 'rgba(0,170,255,0.3)', letterSpacing: 4,
-          }}>2015</div>
-          {/* Simulated heat blobs */}
-          <div style={{
-            position: 'absolute', top: '30%', left: '30%',
-            width: 80, height: 80, borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(255,170,0,0.4), transparent)',
-          }} />
+        {/* Left/Base layer: Baseline 2015–2017 */}
+        <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
+          <MapContainer
+            center={[lat || 19.07, lng || 72.87]}
+            zoom={11}
+            zoomControl={false}
+            dragging={false}
+            scrollWheelZoom={false}
+            doubleClickZoom={false}
+            attributionControl={false}
+            style={{ height: '100%', width: '100%' }}
+          >
+            <TileLayer url={DARK_BASE} />
+            {beforeUrl && <TileLayer url={beforeUrl} opacity={0.78} />}
+          </MapContainer>
         </div>
 
-        {/* 2024 side — hotter, clipped */}
+        {/* Right/Clipped layer: Current Era */}
         <div style={{
-          position: 'absolute', inset: 0,
-          clipPath: `inset(0 ${100 - sliderPos}% 0 0)`,
-          background: 'linear-gradient(135deg, #300000, #600000, #a02000, #ff4400)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          position: 'absolute', inset: 0, pointerEvents: 'none',
+          clipPath: `inset(0 0 0 ${sliderPos}%)`,
         }}>
-          <div style={{
-            fontFamily: 'Orbitron', fontSize: 40, fontWeight: 900,
-            color: 'rgba(255,68,0,0.3)', letterSpacing: 4,
-          }}>2024</div>
-          <div style={{
-            position: 'absolute', top: '20%', left: '40%',
-            width: 120, height: 120, borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(255,34,0,0.6), transparent)',
-          }} />
-          <div style={{
-            position: 'absolute', bottom: '25%', left: '25%',
-            width: 90, height: 90, borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(255,102,0,0.5), transparent)',
-          }} />
+          <MapContainer
+            center={[lat || 19.07, lng || 72.87]}
+            zoom={11}
+            zoomControl={false}
+            dragging={false}
+            scrollWheelZoom={false}
+            doubleClickZoom={false}
+            attributionControl={false}
+            style={{ height: '100%', width: '100%' }}
+          >
+            <TileLayer url={DARK_BASE} />
+            {afterUrl && <TileLayer url={afterUrl} opacity={0.78} />}
+          </MapContainer>
         </div>
 
-        {/* Divider line */}
-        <div
-          onMouseDown={handleMouseDown}
-          onTouchStart={() => { dragging.current = true }}
-          style={{
-            position: 'absolute', top: 0, bottom: 0,
-            left: `${sliderPos}%`, width: 3,
-            background: 'white', cursor: 'ew-resize',
-            transform: 'translateX(-50%)',
-            boxShadow: '0 0 10px rgba(255,255,255,0.8)',
-          }}
-        >
-          {/* Handle */}
+        {/* Divider handle */}
+        <div style={{
+          position: 'absolute', top: 0, bottom: 0, left: `${sliderPos}%`,
+          width: 3, background: '#ffffff', transform: 'translateX(-50%)',
+          boxShadow: '0 0 10px rgba(0,0,0,0.8)', pointerEvents: 'none',
+        }}>
           <div style={{
             position: 'absolute', top: '50%', left: '50%',
             transform: 'translate(-50%, -50%)',
             width: 32, height: 32, borderRadius: '50%',
-            background: 'white', display: 'flex',
-            alignItems: 'center', justifyContent: 'center',
-            boxShadow: '0 0 15px rgba(255,255,255,0.9)',
-            fontSize: 14, cursor: 'ew-resize',
+            background: '#ffffff', color: '#07111f',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontWeight: 700, fontSize: 14, boxShadow: '0 2px 12px rgba(0,0,0,0.6)',
           }}>
             ↔
           </div>
         </div>
 
-        {/* Labels */}
         <div style={{
-          position: 'absolute', top: 12, left: 16,
-          fontFamily: 'Orbitron', fontSize: 12,
-          color: 'var(--cool1)', letterSpacing: 2,
-        }}>◀ 2015</div>
+          position: 'absolute', top: 10, left: 12, zIndex: 500,
+          background: 'rgba(7,17,31,0.85)', border: '1px solid var(--cool2)',
+          padding: '4px 10px', borderRadius: 4,
+          fontFamily: 'Orbitron', fontSize: 11, color: 'var(--cool2)',
+        }}>
+          ◀ {beforePeriod} {baselineLst != null ? `(${baselineLst}°C)` : ''}
+        </div>
         <div style={{
-          position: 'absolute', top: 12, right: 16,
-          fontFamily: 'Orbitron', fontSize: 12,
-          color: 'var(--heat1)', letterSpacing: 2,
-        }}>2024 ▶</div>
-      </div>
-
-      {/* Temp callout */}
-      <div style={{
-        marginTop: 16, textAlign: 'center',
-        fontFamily: 'Share Tech Mono', fontSize: 13,
-        color: 'var(--heat2)',
-      }}>
-        ⚠️ Estimated +{uhiIntensity}°C increase in urban core over 9 years
+          position: 'absolute', top: 10, right: 12, zIndex: 500,
+          background: 'rgba(7,17,31,0.85)', border: '1px solid var(--heat2)',
+          padding: '4px 10px', borderRadius: 4,
+          fontFamily: 'Orbitron', fontSize: 11, color: 'var(--heat2)',
+        }}>
+          {afterPeriod} {currentLst != null ? `(${currentLst}°C)` : ''} ▶
+        </div>
       </div>
     </div>
   )

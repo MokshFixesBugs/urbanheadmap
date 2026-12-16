@@ -5,6 +5,14 @@ __pycache__/
 venv/
 .venv/
 .env
+.env.*
+*.env
+credentials.json
+*credentials*.json
+*service-account*.json
+*service_account*.json
+*.pem
+*.key
 data/
 tests/
 .git/

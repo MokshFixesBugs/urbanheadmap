@@ -139,3 +139,51 @@ def test_gemini_falls_back_to_flash_lite_on_primary_error(client, monkeypatch):
     assert body["source"] == "gemini_ai"
     assert body["model"] == "gemini-3.5-flash-lite"
     assert body["suggestions"]["summary"] == "Cooling plan"
+
+
+def test_secret_redaction_and_env_hygiene(client, monkeypatch, caplog):
+    from pathlib import Path
+    from app.config import get_settings
+
+    fake_key = "test-fake-gemini-secret-key-000000"
+    fake_proj = "secret-gcp-project-999999"
+    monkeypatch.setenv("GEMINI_API_KEY", fake_key)
+    monkeypatch.setenv("GEE_PROJECT", fake_proj)
+    monkeypatch.setenv("DATA_MODE", "fallback")
+    get_settings.cache_clear()
+
+    # 1. /api/health must never leak raw key or project values
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert fake_key not in health.text
+    assert fake_proj not in health.text
+    assert health.json()["gemini_configured"] is True
+
+    # 2. Gemini SDK exception logging must redact API keys
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = RuntimeError(
+        f"upstream error at https://generativelanguage.googleapis.com/v1/models?key={fake_key}"
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="uhi.gemini"):
+        with patch("google.genai.Client", return_value=mock_client):
+            res = client.post(
+                "/api/suggest",
+                json={"city": "Delhi", "force_refresh": True, "data": {"uhi_intensity": 4.0, "hotspots": []}},
+            )
+    assert res.status_code == 200
+    assert res.json()["source"] == "rule_based_fallback"
+    assert fake_key not in res.text
+    assert fake_key not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+    # 3. backend/.env.example must keep credential fields empty
+    env_example = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
+    kv = {}
+    for line in env_example.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    assert kv.get("GEMINI_API_KEY") == ""
+    assert kv.get("GEE_PROJECT") == ""

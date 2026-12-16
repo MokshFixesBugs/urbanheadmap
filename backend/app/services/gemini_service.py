@@ -26,6 +26,15 @@ day/night SUHI, surface albedo, vegetation NDVI, ambient weather, and population
 - Write in plain, direct technical prose; avoid generic clichés, promotional hype, emojis, or filler transitions."""
 
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+_KEY_PARAM_RE = re.compile(r"([?&](?:api_?key|key)=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _redact_secret(message: Any, api_key: str = "") -> str:
+    """Scrub API keys from exception text before logging."""
+    text = str(message)
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    return _KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
 
 
 def _clean_text(val: Any, max_len: int, default: str = "") -> str:
@@ -395,10 +404,17 @@ def get_cooling_advisory(
             return result
         except Exception as exc:
             last_err = exc
-            logger.warning("Gemini model %s failed (%s); trying next/fallback", model_name, exc)
+            logger.warning(
+                "Gemini model %s failed (%s); trying next/fallback",
+                model_name,
+                _redact_secret(exc, api_key),
+            )
 
     # Do NOT cache transient runtime Gemini errors so subsequent calls recover cleanly.
-    logger.warning("All Gemini models failed (%s); returning deterministic rule-based advisory", last_err)
+    logger.warning(
+        "All Gemini models failed (%s); returning deterministic rule-based advisory",
+        _redact_secret(last_err, api_key),
+    )
     return {
         "city": clean_city,
         "source": "rule_based_fallback",

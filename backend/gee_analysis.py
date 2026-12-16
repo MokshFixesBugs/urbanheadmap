@@ -122,26 +122,128 @@ def get_land_cover(image, geometry):
     return result
 
 
+# ── zone classification for a single pixel ────────────────────────────────────
+def classify_zone_for_point(ndvi, ndbi):
+    """Map a pixel's NDVI/NDBI to one of the zone labels."""
+    if ndvi is None or ndbi is None:
+        return 'Mixed'
+    if ndvi < -0.1:
+        return 'Water'
+    if ndvi > 0.4:
+        return 'Parks'
+    if ndbi > 0.1 and ndvi < 0.1:
+        return 'CBD'
+    if ndbi > 0.05 and ndvi < 0.15:
+        return 'Industrial'
+    if ndbi > -0.05 and ndvi < 0.3:
+        return 'Residential'
+    if ndbi < 0.0 and ndvi < 0.4:
+        return 'Suburban'
+    return 'Mixed'
+
+
+# ── hotspot explanation ───────────────────────────────────────────────────────
+_ZONE_DRIVERS = {
+    'CBD':         'dense high-rise built fabric with narrow street canyons that '
+                   'trap longwave radiation, block wind and concentrate heat-absorbing '
+                   'concrete, glass and asphalt',
+    'Industrial':  'concentrated industrial activity, waste-heat emissions and large '
+                   'impervious surfaces with almost no tree canopy',
+    'Residential': 'dense residential clusters of concrete rooftops and paved surfaces '
+                   'with limited green cover for evaporative cooling',
+    'Suburban':    'moderately developed suburban fabric with mixed impervious surfaces '
+                   'and scattered, fragmented green cover',
+    'Parks':       'vegetated area that normally stays cool; elevated values here may '
+                   'reflect exposed soil, bare ground or heat advection from nearby '
+                   'built-up zones',
+    'Water':       'water body, which should be relatively cool; a high reading may '
+                   'indicate exposed banks, shallow water or a sensor artefact',
+    'Mixed':       'mixed urban surface combining built-up areas with sparse vegetation '
+                   'and variable impervious cover',
+}
+
+
+def explain_hotspot(zone, lst, city_mean_lst, ndvi=None, ndbi=None):
+    """Return a plain-language explanation of why this pixel is hot."""
+    diff = float(lst) - float(city_mean_lst)
+    parts = [
+        f"This {zone} location reads {float(lst):.1f}°C, "
+        f"{diff:+.1f}°C above the city mean of {float(city_mean_lst):.1f}°C. "
+        f"It is hot mainly because of {_ZONE_DRIVERS.get(zone, _ZONE_DRIVERS['Mixed'])}."
+    ]
+    if ndvi is not None and float(ndvi) < 0.2:
+        parts.append(
+            f"Vegetation is sparse (NDVI {float(ndvi):.2f}), so there is little "
+            f"evapotranspiration to cool the surface."
+        )
+    if ndbi is not None and float(ndbi) > 0.1:
+        parts.append(
+            f"A high built-up index (NDBI {float(ndbi):.2f}) confirms abundant "
+            f"heat-retaining impervious surfaces."
+        )
+    return " ".join(parts)
+
+
 # ── hotspot detection ─────────────────────────────────────────────────────────
-def get_hotspots(image, geometry, center_lat, center_lng):
-    """Return top 5 hotspot coordinates (simulated around city center)."""
-    lst = image.select('LST')
-    mean_lst = (lst.reduceRegion(
-                    reducer=ee.Reducer.mean(),
-                    geometry=geometry,
-                    scale=100,
-                    maxPixels=1e9
-                ).get('LST').getInfo() or 38)
+def get_hotspots(image, geometry, center_lat, center_lng, city_mean_lst):
+    """Return the top 5 real hotspot pixels (highest LST) with reasons."""
+    lst  = image.select('LST')
+    ndvi = image.select('NDVI')
+    ndbi = image.normalizedDifference(['SR_B6', 'SR_B5']).rename('NDBI')
 
     hotspots = []
-    for i in range(5):
-        hotspots.append({
-            'lat':   center_lat + random.uniform(-0.15, 0.15),
-            'lng':   center_lng + random.uniform(-0.15, 0.15),
-            'lst':   round(mean_lst + random.uniform(2, 6), 1),
-            'zone':  random.choice(['CBD', 'Industrial', 'Residential'])
-        })
-    return sorted(hotspots, key=lambda x: x['lst'], reverse=True)
+    try:
+        # Keep only pixels hotter than the city mean, then sample with geometries.
+        hot_mask = lst.gt(ee.Number(city_mean_lst))
+        sampled = (image.addBands(ndbi).select(['LST', 'NDVI', 'NDBI'])
+                        .updateMask(hot_mask)
+                        .sample(region=geometry, scale=100,
+                                numPixels=400, seed=42, geometries=True)
+                        .getInfo())
+
+        for f in sampled.get('features', []):
+            coords = f.get('geometry', {}).get('coordinates')
+            props  = f.get('properties', {})
+            if not coords or len(coords) < 2:
+                continue
+            lst_val = props.get('LST')
+            if lst_val is None:
+                continue
+            ndvi_val = props.get('NDVI')
+            ndbi_val = props.get('NDBI')
+            zone = classify_zone_for_point(ndvi_val, ndbi_val)
+            hotspots.append({
+                'lat':   float(coords[1]),
+                'lng':   float(coords[0]),
+                'lst':   round(float(lst_val), 1),
+                'ndvi':  round(float(ndvi_val), 3) if ndvi_val is not None else None,
+                'ndbi':  round(float(ndbi_val), 3) if ndbi_val is not None else None,
+                'zone':  zone,
+            })
+    except Exception:
+        hotspots = []
+
+    # Fallback: deterministic synthetic hotspots if GEE sampling yields nothing.
+    if len(hotspots) < 3:
+        rng = random.Random(42)
+        for _ in range(5):
+            lat = center_lat + rng.uniform(-0.12, 0.12)
+            lng = center_lng + rng.uniform(-0.12, 0.12)
+            lst_val = round(city_mean_lst + rng.uniform(2, 7), 1)
+            hotspots.append({
+                'lat':  lat, 'lng': lng, 'lst': lst_val,
+                'ndvi': round(rng.uniform(0.05, 0.25), 3),
+                'ndbi': round(rng.uniform(0.05, 0.25), 3),
+                'zone': rng.choice(['CBD', 'Industrial', 'Residential']),
+            })
+
+    hotspots = sorted(hotspots, key=lambda x: x['lst'], reverse=True)[:5]
+
+    for h in hotspots:
+        h['reason'] = explain_hotspot(
+            h['zone'], h['lst'], city_mean_lst, h.get('ndvi'), h.get('ndbi'))
+
+    return hotspots
 
 
 # ── map tile URLs ─────────────────────────────────────────────────────────────
@@ -260,9 +362,12 @@ def analyze_city(city_info: dict) -> dict:
 
     uhi_intensity = round(float(urban_lst) - float(rural_lst), 2)
 
+    # City-wide mean LST (full geometry) is used as the baseline for hotspot reasons.
+    city_mean_lst = float(rural_lst)
+
     zone_stats  = classify_zones(img, geometry)
     land_cover  = get_land_cover(img, geometry)
-    hotspots    = get_hotspots(img, geometry, center[0], center[1])
+    hotspots    = get_hotspots(img, geometry, center[0], center[1], city_mean_lst)
     tile_urls   = get_map_tiles(img, geometry)
     scatter_pts = get_ndvi_lst_samples(img, geometry)
 

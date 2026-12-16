@@ -369,4 +369,53 @@ describe('ApiKeysSection', () => {
     expect(screen.getByText(/GOOGLE GEMINI AI · 3-STEP SETUP/i)).toBeInTheDocument()
     expect(screen.getByText(/GOOGLE EARTH ENGINE · 3-STEP SETUP/i)).toBeInTheDocument()
   })
+
+  it('auto-retries when backend is transiently starting and supports manual RETRY CONNECTION', async () => {
+    const getSpy = vi
+      .spyOn(uhiService, 'getApiKeysStatus')
+      .mockResolvedValueOnce({
+        error: true,
+        backendUnavailable: true,
+        message: 'Backend API (http://127.0.0.1:5000) is starting or offline.',
+      })
+      .mockResolvedValueOnce(buildSnapshot())
+    const onKeysUpdated = vi.fn()
+
+    const { unmount } = render(
+      <ApiKeysSection onKeysUpdated={onKeysUpdated} retryDelaysMs={[10, 10, 10]} />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /API KEYS/i })).toBeInTheDocument()
+      expect(screen.getByText(/••••••••1234/)).toBeInTheDocument()
+    })
+    expect(getSpy).toHaveBeenCalledTimes(2)
+    expect(onKeysUpdated).toHaveBeenCalledTimes(1)
+    unmount()
+
+    vi.restoreAllMocks()
+    const manualSpy = vi
+      .spyOn(uhiService, 'getApiKeysStatus')
+      .mockResolvedValueOnce({
+        error: true,
+        backendUnavailable: false,
+        message: 'Backend API unreachable',
+      })
+      .mockResolvedValueOnce(buildSnapshot())
+    const onManualRecover = vi.fn()
+
+    render(<ApiKeysSection onKeysUpdated={onManualRecover} />)
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Backend API unreachable/i)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /RETRY CONNECTION/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/••••••••1234/)).toBeInTheDocument()
+    })
+    expect(manualSpy).toHaveBeenCalledTimes(2)
+    expect(onManualRecover).toHaveBeenCalledTimes(1)
+  })
 })

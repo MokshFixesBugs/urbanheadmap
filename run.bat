@@ -280,21 +280,21 @@ REM ==========================================================
 call :locate_prereqs
 if errorlevel 1 exit /b 1
 
-echo %C_CYAN%[Step 1/4]%C_RESET% Clearing any stale UHI processes on ports 5000 and 5173...
+echo %C_CYAN%[Step 1/5]%C_RESET% Clearing any stale UHI processes on ports 5000 and 5173...
 call :stop_services silent
 if errorlevel 1 exit /b 1
 
-echo %C_CYAN%[Step 2/4]%C_RESET% Verifying Backend environment ^& dependencies...
+echo %C_CYAN%[Step 2/5]%C_RESET% Verifying Backend environment ^& dependencies...
 call :ensure_backend_env
 if errorlevel 1 exit /b 1
 
-echo %C_CYAN%[Step 3/4]%C_RESET% Verifying Frontend dependencies...
+echo %C_CYAN%[Step 3/5]%C_RESET% Verifying Frontend dependencies...
 call :ensure_frontend_deps
 if errorlevel 1 exit /b 1
 
 if not exist "%RUN_DIR%" mkdir "%RUN_DIR%"
 
-echo %C_CYAN%[Step 4/4]%C_RESET% Launching Backend (:5000) and Frontend (:5173)...
+echo %C_CYAN%[Step 4/5]%C_RESET% Launching Backend (:5000) and waiting for health...
 set "UVICORN_ARGS=venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 5000"
 if "%RELOAD%"=="1" set "UVICORN_ARGS=%UVICORN_ARGS% --reload"
 
@@ -307,16 +307,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "UHI_FRONTEND_DIR=%ROOT_DIR%\frontend"
-set "UHI_FRONTEND_PID_FILE=%FRONTEND_PID_FILE%"
-set "UHI_FRONTEND_CMD=title UHI Frontend (Vite :5173) && npm run dev -- --port 5173 --strictPort"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', $env:UHI_FRONTEND_CMD -WorkingDirectory $env:UHI_FRONTEND_DIR -PassThru; Set-Content -Path $env:UHI_FRONTEND_PID_FILE -Value $p.Id -Encoding ascii"
-if errorlevel 1 (
-    echo %C_RED%[ERROR]%C_RESET% Failed to launch Frontend server window.
-    exit /b 1
-)
-
-echo.
 echo [INFO] Waiting for Backend API (http://127.0.0.1:5000/api/health)...
 call :wait_url "http://127.0.0.1:5000/api/health" 30 "Backend"
 if errorlevel 1 (
@@ -325,6 +315,16 @@ if errorlevel 1 (
     exit /b 1
 )
 echo %C_GREEN%[OK]%C_RESET% Backend API is healthy.
+
+echo %C_CYAN%[Step 5/5]%C_RESET% Launching Frontend (:5173)...
+set "UHI_FRONTEND_DIR=%ROOT_DIR%\frontend"
+set "UHI_FRONTEND_PID_FILE=%FRONTEND_PID_FILE%"
+set "UHI_FRONTEND_CMD=title UHI Frontend (Vite :5173) && npm run dev -- --port 5173 --strictPort"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', $env:UHI_FRONTEND_CMD -WorkingDirectory $env:UHI_FRONTEND_DIR -PassThru; Set-Content -Path $env:UHI_FRONTEND_PID_FILE -Value $p.Id -Encoding ascii"
+if errorlevel 1 (
+    echo %C_RED%[ERROR]%C_RESET% Failed to launch Frontend server window.
+    exit /b 1
+)
 
 echo [INFO] Waiting for Frontend App (http://localhost:5173)...
 call :wait_url "http://localhost:5173" 30 "Frontend"
@@ -363,9 +363,9 @@ exit /b 0
 set "_MODE=%~1"
 set "STOPPED_ANY=0"
 
-REM Layer 1: Kill tracked launcher process trees (.run\backend.pid & .run\frontend.pid)
-call :kill_pid_file "%BACKEND_PID_FILE%" "Backend"
+REM Layer 1: Kill tracked launcher process trees (Frontend first so Vite stops proxying before Backend exits)
 call :kill_pid_file "%FRONTEND_PID_FILE%" "Frontend"
+call :kill_pid_file "%BACKEND_PID_FILE%" "Backend"
 
 REM Layer 2: Kill any titled UHI console windows if PID files were missing
 for /f "tokens=1,2 delims=|" %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Process -Name cmd -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '^UHI (Backend|Frontend) \(' } | ForEach-Object { Write-Output ($_.Id.ToString() + '|' + $_.MainWindowTitle) }" 2^>nul') do (
@@ -376,11 +376,11 @@ for /f "tokens=1,2 delims=|" %%A in ('powershell -NoProfile -ExecutionPolicy Byp
     )
 )
 
-REM Layer 3: Free TCP ports 5000 and 5173 for project processes only
+REM Layer 3: Free TCP ports 5173 then 5000 for project processes only
 set "KILLED_ANY=0"
 set "PORT_CONFLICT=0"
-call :free_port 5000 "Backend"
 call :free_port 5173 "Frontend"
+call :free_port 5000 "Backend"
 if "%KILLED_ANY%"=="1" set "STOPPED_ANY=1"
 
 if "%STOPPED_ANY%"=="1" (

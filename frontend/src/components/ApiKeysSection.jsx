@@ -134,10 +134,14 @@ function BookIcon() {
   )
 }
 
-export default function ApiKeysSection({ onKeysUpdated }) {
+const DEFAULT_RETRY_DELAYS_MS = [1500, 2500, 4000]
+
+export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS }) {
   const [statusData, setStatusData] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [retrying, setRetrying] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const [reloadTick, setReloadTick] = useState(0)
 
   const [drafts, setDrafts] = useState(EMPTY_DRAFTS)
   const [revealed, setRevealed] = useState({})
@@ -175,22 +179,49 @@ export default function ApiKeysSection({ onKeysUpdated }) {
 
   useEffect(() => {
     let active = true
+    let retryTimer = null
     const controller = new AbortController()
-    getApiKeysStatus({ signal: controller.signal }).then((res) => {
-      if (!active || res.aborted) return
-      setLoading(false)
-      if (res.error) {
-        setLoadError(res.message || 'Unable to load API key status.')
-      } else {
-        setLoadError('')
-        applyServerSnapshot(res)
-      }
-    })
+
+    const fetchStatus = (attempt) => {
+      getApiKeysStatus({ signal: controller.signal }).then((res) => {
+        if (!active || res.aborted) return
+        if (res.error) {
+          if (res.backendUnavailable && attempt < retryDelaysMs.length) {
+            setRetrying(true)
+            retryTimer = setTimeout(() => {
+              if (active) fetchStatus(attempt + 1)
+            }, retryDelaysMs[attempt])
+            return
+          }
+          setLoading(false)
+          setRetrying(false)
+          setLoadError(res.message || 'Unable to load API key status.')
+        } else {
+          setLoading(false)
+          setRetrying(false)
+          setLoadError('')
+          applyServerSnapshot(res)
+          if (attempt > 0 || reloadTick > 0) {
+            onKeysUpdated?.()
+          }
+        }
+      })
+    }
+
+    fetchStatus(0)
     return () => {
       active = false
+      if (retryTimer !== null) clearTimeout(retryTimer)
       controller.abort()
     }
-  }, [applyServerSnapshot])
+  }, [applyServerSnapshot, onKeysUpdated, reloadTick, retryDelaysMs])
+
+  const handleRetryConnection = () => {
+    setLoading(true)
+    setRetrying(false)
+    setLoadError('')
+    setReloadTick((t) => t + 1)
+  }
 
   const slotsById = useMemo(() => {
     const map = {}
@@ -698,7 +729,9 @@ export default function ApiKeysSection({ onKeysUpdated }) {
 
         {loading && (
           <div style={{ padding: '18px 0', fontFamily: 'Share Tech Mono, monospace', fontSize: 12, color: 'var(--dim)' }}>
-            Loading API key configuration status...
+            {retrying
+              ? 'Connecting to Backend API (http://127.0.0.1:5000)...'
+              : 'Loading API key configuration status...'}
           </div>
         )}
 
@@ -713,9 +746,27 @@ export default function ApiKeysSection({ onKeysUpdated }) {
               fontFamily: 'Share Tech Mono, monospace',
               fontSize: 12,
               color: '#fca5a5',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 10,
             }}
           >
-            {loadError}
+            <div>
+              <div>{loadError}</div>
+              <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 4 }}>
+                Ensure the FastAPI backend is running on port 5000 (via <code className="mono">run.bat start</code>).
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-accent"
+              onClick={handleRetryConnection}
+              style={{ padding: '7px 12px', fontSize: 10, flexShrink: 0 }}
+            >
+              RETRY CONNECTION
+            </button>
           </div>
         )}
 

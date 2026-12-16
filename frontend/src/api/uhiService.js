@@ -9,11 +9,24 @@ const handleError = (err) => {
   const aborted = Boolean(
     axios.isCancel(err) || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED'
   )
+  const status = err?.response?.status
+  const backendUnavailable = Boolean(
+    !aborted &&
+      (err?.response?.data?.backend_unavailable ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        err?.code === 'ERR_NETWORK')
+  )
+  const fallbackMsg = backendUnavailable
+    ? 'Backend API (http://127.0.0.1:5000) is starting or offline. Start it via run.bat start.'
+    : 'Network error'
   return {
     error: true,
     aborted,
-    status: err?.response?.status,
-    message: aborted ? 'Request cancelled' : err?.response?.data?.error || err?.message || 'Network error',
+    status,
+    backendUnavailable,
+    message: aborted ? 'Request cancelled' : err?.response?.data?.error || err?.message || fallbackMsg,
   }
 }
 

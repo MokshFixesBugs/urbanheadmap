@@ -42,10 +42,29 @@ export default function Home() {
 
   useEffect(() => {
     let active = true
-    getHealth().then(res => {
-      if (active && !res.error) setHealth(res)
-    })
-    return () => { active = false }
+    let retryTimer = null
+    const controller = new AbortController()
+    const retryDelays = [1500, 2500, 4000]
+
+    const fetchHealth = (attempt) => {
+      getHealth({ signal: controller.signal }).then(res => {
+        if (!active || res.aborted) return
+        if (!res.error) {
+          setHealth(res)
+        } else if (res.backendUnavailable && attempt < retryDelays.length) {
+          retryTimer = setTimeout(() => {
+            if (active) fetchHealth(attempt + 1)
+          }, retryDelays[attempt])
+        }
+      })
+    }
+
+    fetchHealth(0)
+    return () => {
+      active = false
+      if (retryTimer !== null) clearTimeout(retryTimer)
+      controller.abort()
+    }
   }, [])
 
   const clearHistory = () => {

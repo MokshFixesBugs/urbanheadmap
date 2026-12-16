@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+import re
+from typing import Any, Optional
 
 from google import genai
 from google.genai import types
@@ -12,6 +13,15 @@ from app.config import get_settings
 from app.schemas import SuggestionsPayload
 
 logger = logging.getLogger("uhi.gemini")
+_KEY_PARAM_RE = re.compile(r"([?&](?:api_?key|key)=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _redact_secret(message: Any, api_key: str = "") -> str:
+    """Scrub API keys from exception text before logging."""
+    text = str(message)
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    return _KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
 
 _SYSTEM_INSTRUCTIONS = """You are a senior urban climatologist advising municipal planners and residents
 on reducing Urban Heat Island (UHI) intensity. Given real satellite-derived heat metrics, diurnal
@@ -198,9 +208,16 @@ def get_cooling_advisory(city_name: str, data: dict) -> dict:
             return result
         except Exception as exc:
             last_err = exc
-            logger.warning("Gemini model %s failed (%s); trying next/fallback", model_name, exc)
+            logger.warning(
+                "Gemini model %s failed (%s); trying next/fallback",
+                model_name,
+                _redact_secret(exc, api_key),
+            )
 
-    logger.warning("All Gemini models failed (%s); returning deterministic rule-based advisory", last_err)
+    logger.warning(
+        "All Gemini models failed (%s); returning deterministic rule-based advisory",
+        _redact_secret(last_err, api_key),
+    )
     result = {
         "city": city_name,
         "source": "rule_based_fallback",

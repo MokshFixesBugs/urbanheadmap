@@ -38,6 +38,9 @@ frontend/dist/
 frontend/coverage/
 frontend/.vitest/
 
+# Launcher runtime PIDs / logs
+.run/
+
 # OS
 .DS_Store
 Thumbs.db

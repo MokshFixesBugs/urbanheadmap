@@ -24,10 +24,15 @@ Copy `backend/.env.example` to `backend/.env`:
 
 ```env
 GEE_PROJECT=your-gcp-earth-engine-project-id
+GEE_FALLBACK_PROJECT=your-backup-gee-project-id
 DATA_MODE=auto          # auto | gee | fallback
 GEMINI_API_KEY=your-gemini-api-key
+GEMINI_FALLBACK_API_KEY=your-backup-gemini-api-key
 GEMINI_MODEL=gemini-3.5-flash
 GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
+API_KEYS_UI_ENABLED=true
+API_KEYS_ADMIN_TOKEN=
+API_KEYS_ALLOW_REMOTE=false
 CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 CACHE_DB_PATH=data/uhi_cache.db
 CACHE_MAX_ENTRIES=5000
@@ -36,14 +41,25 @@ RATE_LIMIT_ENABLED=true
 LOG_LEVEL=INFO
 ```
 
+> **Homepage API Keys Manager:** You can also enter, verify, or clear primary and fallback credentials directly from the **API Keys** section at the bottom of the homepage (`http://localhost:5173/#api-keys`). Values are validated, written atomically to `backend/.env` (never stored in browser storage), and hot-reloaded in-process. By default, web writes are restricted to localhost unless `API_KEYS_ADMIN_TOKEN` is configured.
+
 > **Note on `DATA_MODE=auto`:** When `GEE_PROJECT` is set and Earth Engine credentials are authorized (`earthengine authenticate`), live multi-sensor GEE data is used. When `GEE_PROJECT` is unset, the backend transparently runs in **Scientific Fallback Demo Mode** (`provenance.data_mode = "fallback_demo"`) with a prominent UI banner and local RGBA PNG raster tiles so every endpoint, map layer, and test remains functional.
 
 ---
 
 ## 🚀 Running Locally
 
-### Option A: Windows One-Click Launcher
-Double-click `run.bat` (auto-creates `backend/venv`, installs dependencies, starts FastAPI on `:5000` and Vite on `:5173`).
+### Option A: Windows Control Console (`run.bat` & `stop.bat`)
+Double-click `run.bat` to open the interactive **Control Console** (Start / Stop / Restart / Status & Health Check / Run Tests / Sync Dependencies), or double-click `stop.bat` to cleanly shut down all running servers and console windows.
+
+CLI usage:
+```bat
+run.bat start [--reload] [--no-browser] [--no-pause]   # Start Backend (:5000) & Frontend (:5173)
+run.bat stop [--no-pause]                               # Stop all UrbanHeat servers & windows (or run stop.bat)
+run.bat restart [--reload] [--no-browser] [--no-pause] # Clean restart
+run.bat status [--no-pause]                             # Check live port PIDs & /api/health
+run.bat test [--no-pause]                               # Run backend pytest + frontend lint & Vitest
+```
 
 ### Option B: Manual Development
 ```bash
@@ -90,6 +106,9 @@ npm run build
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/health` | `GET` | Provider readiness (`live_gee` vs `fallback_demo`), Gemini & SQLite cache stats |
+| `/api/keys` | `GET` | Masked API key & fallback readiness status + keyless service inventory |
+| `/api/keys` | `PUT` | Validate & save allowlisted API keys/models to `backend/.env` with live reload |
+| `/api/keys/verify` | `POST` | Live connectivity check for configured primary & fallback Gemini/GEE slots |
 | `/api/geocode?q=` | `GET` | Cached worldwide Nominatim city autocomplete |
 | `/api/analyze?city=` | `GET` | Full EO, diurnal, population, weather, regression, tiles & mitigation payload |
 | `/api/analyze/stream?city=` | `GET` | SSE real-time pipeline progress stream |

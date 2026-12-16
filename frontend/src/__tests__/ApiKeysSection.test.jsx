@@ -289,4 +289,84 @@ describe('ApiKeysSection', () => {
     expect(screen.getByRole('button', { name: /VERIFY CONNECTIONS/i })).toBeDisabled()
     expect(screen.getByLabelText('Primary Gemini API Key')).toBeDisabled()
   })
+
+  it('renders verified official source & documentation links safely and toggles setup guide', async () => {
+    vi.spyOn(uhiService, 'getApiKeysStatus').mockResolvedValue(
+      buildSnapshot({
+        provider_links: {
+          gemini: [
+            { label: 'Get Gemini API Key', url: 'https://aistudio.google.com/apikey', kind: 'console', description: 'AI Studio' },
+            { label: 'API Key Guide', url: 'https://ai.google.dev/gemini-api/docs/api-key', kind: 'docs', description: 'Guide' },
+            { label: 'Model Catalog', url: 'https://ai.google.dev/gemini-api/docs/models', kind: 'docs', description: 'Models' },
+          ],
+          gee: [
+            { label: 'Register GEE Project', url: 'https://console.cloud.google.com/earth-engine/configuration', kind: 'console', description: 'Console' },
+            { label: 'Setup Guide', url: 'https://developers.google.com/earth-engine/guides/access', kind: 'docs', description: 'Access' },
+            { label: 'Auth CLI Docs', url: 'https://developers.google.com/earth-engine/guides/auth', kind: 'docs', description: 'Auth' },
+          ],
+        },
+        keyless_services: [
+          {
+            id: 'open_meteo',
+            name: 'Open-Meteo Weather',
+            provider: 'api.open-meteo.com',
+            purpose: 'Live ambient weather',
+            requires_key: false,
+            docs_url: 'https://open-meteo.com/en/docs',
+          },
+          {
+            id: 'osm_nominatim',
+            name: 'OSM Nominatim Geocoding',
+            provider: 'nominatim.openstreetmap.org',
+            purpose: 'City search & reverse geocoding',
+            requires_key: false,
+            docs_url: 'https://nominatim.org/release-docs/latest/api/Overview/',
+          },
+          {
+            id: 'basemap_tiles',
+            name: 'Esri ArcGIS & OSM Basemaps',
+            provider: 'Esri / OpenStreetMap',
+            purpose: 'Basemap layers',
+            requires_key: false,
+            docs_url: 'https://operations.osmfoundation.org/policies/tiles/',
+          },
+        ],
+      })
+    )
+
+    render(<ApiKeysSection />)
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /Get Gemini API Key/i })).toBeInTheDocument()
+    })
+
+    const expectedUrls = [
+      'https://aistudio.google.com/apikey',
+      'https://ai.google.dev/gemini-api/docs/api-key',
+      'https://ai.google.dev/gemini-api/docs/models',
+      'https://console.cloud.google.com/earth-engine/configuration',
+      'https://developers.google.com/earth-engine/guides/access',
+      'https://developers.google.com/earth-engine/guides/auth',
+      'https://open-meteo.com/en/docs',
+      'https://nominatim.org/release-docs/latest/api/Overview/',
+      'https://operations.osmfoundation.org/policies/tiles/',
+    ]
+
+    const links = screen.getAllByRole('link')
+    const hrefs = links.map((a) => a.getAttribute('href'))
+    for (const expected of expectedUrls) {
+      expect(hrefs).toContain(expected)
+    }
+    for (const a of links) {
+      expect(a).toHaveAttribute('target', '_blank')
+      expect(a).toHaveAttribute('rel', 'noopener noreferrer')
+    }
+
+    const guideBtn = screen.getByRole('button', { name: /HOW TO GET KEYS/i })
+    expect(guideBtn).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(guideBtn)
+    expect(guideBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText(/GOOGLE GEMINI AI · 3-STEP SETUP/i)).toBeInTheDocument()
+    expect(screen.getByText(/GOOGLE EARTH ENGINE · 3-STEP SETUP/i)).toBeInTheDocument()
+  })
 })

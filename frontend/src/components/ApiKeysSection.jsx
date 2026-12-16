@@ -15,16 +15,53 @@ const EMPTY_DRAFTS = {
   gee_fallback_project: '',
 }
 
-const INPUT_STYLE = {
-  width: '100%',
-  background: 'var(--bg)',
-  border: '1px solid var(--border)',
-  borderRadius: 4,
-  padding: '9px 11px',
-  color: 'var(--text-bright)',
-  fontFamily: 'Share Tech Mono, monospace',
-  fontSize: 12,
-  outline: 'none',
+const DEFAULT_PROVIDER_LINKS = {
+  gemini: [
+    {
+      label: 'Get Gemini API Key',
+      url: 'https://aistudio.google.com/apikey',
+      kind: 'console',
+      description: 'Create primary & fallback keys in Google AI Studio',
+    },
+    {
+      label: 'API Key Guide',
+      url: 'https://ai.google.dev/gemini-api/docs/api-key',
+      kind: 'docs',
+      description: 'Official Gemini API key setup & billing limits',
+    },
+    {
+      label: 'Model Catalog',
+      url: 'https://ai.google.dev/gemini-api/docs/models',
+      kind: 'docs',
+      description: 'Browse available Gemini model IDs',
+    },
+  ],
+  gee: [
+    {
+      label: 'Register GEE Project',
+      url: 'https://console.cloud.google.com/earth-engine/configuration',
+      kind: 'console',
+      description: 'Create or register a Google Cloud Project for Earth Engine',
+    },
+    {
+      label: 'Setup Guide',
+      url: 'https://developers.google.com/earth-engine/guides/access',
+      kind: 'docs',
+      description: 'Non-commercial & commercial Earth Engine registration steps',
+    },
+    {
+      label: 'Auth CLI Docs',
+      url: 'https://developers.google.com/earth-engine/guides/auth',
+      kind: 'docs',
+      description: 'Authenticate local host via earthengine authenticate',
+    },
+  ],
+}
+
+const DEFAULT_KEYLESS_DOCS = {
+  open_meteo: 'https://open-meteo.com/en/docs',
+  osm_nominatim: 'https://nominatim.org/release-docs/latest/api/Overview/',
+  basemap_tiles: 'https://operations.osmfoundation.org/policies/tiles/',
 }
 
 function slotBadgeStyle(tone) {
@@ -49,6 +86,54 @@ function slotBadgeStyle(tone) {
   }
 }
 
+function ExternalArrowIcon() {
+  return (
+    <svg
+      className="apikey-ext-arrow"
+      width="11"
+      height="11"
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function KeyIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M9.5 6.5a3.5 3.5 0 1 0-4.95 4.95L2 14v1.5h2v-1.5h1.5v-1.5l1.2-1.2a3.5 3.5 0 0 0 2.8-4.8Zm.5-1a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function BookIcon() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M2.5 3.5A1.5 1.5 0 0 1 4 2h3.5v11.5H4a1.5 1.5 0 0 0-1.5 1.5V3.5Zm11 0A1.5 1.5 0 0 0 12 2H8.5v11.5H12a1.5 1.5 0 0 1 1.5 1.5V3.5Z"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 export default function ApiKeysSection({ onKeysUpdated }) {
   const [statusData, setStatusData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -65,6 +150,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
     gemini_fallback_model: false,
   })
   const [adminToken, setAdminToken] = useState('')
+  const [guideOpen, setGuideOpen] = useState(false)
 
   const [saving, setSaving] = useState(false)
   const [clearingId, setClearingId] = useState('')
@@ -231,6 +317,33 @@ export default function ApiKeysSection({ onKeysUpdated }) {
   }, [summary])
 
   const recommendedModels = statusData?.recommended_gemini_models || []
+  const geminiLinks = statusData?.provider_links?.gemini || DEFAULT_PROVIDER_LINKS.gemini
+  const geeLinks = statusData?.provider_links?.gee || DEFAULT_PROVIDER_LINKS.gee
+
+  const renderPortalBar = (links, warm = false) => (
+    <div className="apikey-portal-bar" aria-label="Official API console and documentation links">
+      {links.map((item) => {
+        const isPrimary = item.kind === 'console'
+        const cls = isPrimary
+          ? `apikey-portal-link ${warm ? 'apikey-portal-link--primary-warm' : 'apikey-portal-link--primary'}`
+          : 'apikey-portal-link'
+        return (
+          <a
+            key={`${item.label}-${item.url}`}
+            href={item.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={item.description}
+            className={cls}
+          >
+            {isPrimary ? <KeyIcon /> : <BookIcon />}
+            <span>{item.label}</span>
+            <ExternalArrowIcon />
+          </a>
+        )
+      })}
+    </div>
+  )
 
   const renderSecretField = (fieldId, placeholder) => {
     const slot = slotsById[fieldId]
@@ -244,7 +357,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
           : 'not set'
 
     return (
-      <div style={{ marginBottom: 14 }}>
+      <div style={{ marginBottom: 15 }}>
         <div style={{
           display: 'flex',
           justifyContent: 'space-between',
@@ -273,6 +386,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <input
             id={`apikey-${fieldId}`}
+            className="apikey-input"
             type={isRevealed ? 'text' : 'password'}
             value={drafts[fieldId]}
             onChange={(e) => setDrafts((prev) => ({ ...prev, [fieldId]: e.target.value }))}
@@ -280,7 +394,6 @@ export default function ApiKeysSection({ onKeysUpdated }) {
             autoComplete="off"
             spellCheck={false}
             disabled={!writable || busy}
-            style={INPUT_STYLE}
           />
           <button
             type="button"
@@ -314,12 +427,12 @@ export default function ApiKeysSection({ onKeysUpdated }) {
         <div style={{
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'center',
+          alignItems: 'flex-start',
           gap: 8,
           flexWrap: 'wrap',
-          marginTop: 5,
+          marginTop: 6,
         }}>
-          <span style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 13, color: 'var(--dim)', lineHeight: 1.35 }}>
+          <span style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 13, color: 'var(--dim)', lineHeight: 1.35, flex: '1 1 210px' }}>
             <code className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>{slot?.env_var}</code>
             {' · '}
             {slot?.description}
@@ -329,15 +442,10 @@ export default function ApiKeysSection({ onKeysUpdated }) {
               href={slot.docs_url}
               target="_blank"
               rel="noopener noreferrer"
-              style={{
-                fontFamily: 'Share Tech Mono, monospace',
-                fontSize: 10,
-                color: 'var(--accent)',
-                textDecoration: 'none',
-                whiteSpace: 'nowrap',
-              }}
+              className="apikey-inline-link"
             >
-              Get Key ↗
+              <span>{slot.docs_label || 'Get Key'}</span>
+              <ExternalArrowIcon />
             </a>
           )}
         </div>
@@ -364,24 +472,45 @@ export default function ApiKeysSection({ onKeysUpdated }) {
     const val = modelDrafts[fieldId] || ''
     const isCustom = Boolean(customModelMode[fieldId])
     const selectVal = isCustom ? '__custom__' : val
+    const slot = slotsById[fieldId]
 
     return (
       <div>
-        <label
-          htmlFor={`apikey-${fieldId}`}
-          style={{
-            display: 'block',
-            fontFamily: 'Share Tech Mono, monospace',
-            fontSize: 10,
-            color: 'var(--dim)',
-            marginBottom: 5,
-            letterSpacing: 0.6,
-          }}
-        >
-          {label} ({envVar})
-        </label>
+        <div style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 6,
+          marginBottom: 5,
+        }}>
+          <label
+            htmlFor={`apikey-${fieldId}`}
+            style={{
+              display: 'block',
+              fontFamily: 'Share Tech Mono, monospace',
+              fontSize: 10,
+              color: 'var(--dim)',
+              letterSpacing: 0.6,
+            }}
+          >
+            {label} ({envVar})
+          </label>
+          {fieldId === 'gemini_model' && (
+            <a
+              href={slot?.docs_url || 'https://ai.google.dev/gemini-api/docs/models'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="apikey-keyless-doc"
+              style={{ fontSize: 9.5 }}
+            >
+              <span>Models</span>
+              <ExternalArrowIcon />
+            </a>
+          )}
+        </div>
         <select
           id={`apikey-${fieldId}`}
+          className="apikey-input"
           value={selectVal}
           disabled={!writable || busy}
           onChange={(e) => {
@@ -393,7 +522,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
               setModelDrafts((prev) => ({ ...prev, [fieldId]: next }))
             }
           }}
-          style={{ ...INPUT_STYLE, cursor: writable ? 'pointer' : 'not-allowed' }}
+          style={{ cursor: writable ? 'pointer' : 'not-allowed' }}
         >
           {recommendedModels.map((m) => (
             <option key={m} value={m}>
@@ -406,6 +535,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
         {isCustom && (
           <input
             type="text"
+            className="apikey-input"
             aria-label={`Custom ${label}`}
             value={val}
             onChange={(e) => setModelDrafts((prev) => ({ ...prev, [fieldId]: e.target.value }))}
@@ -413,7 +543,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
             autoComplete="off"
             spellCheck={false}
             disabled={!writable || busy}
-            style={{ ...INPUT_STYLE, marginTop: 6 }}
+            style={{ marginTop: 6 }}
           />
         )}
       </div>
@@ -432,7 +562,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
         zIndex: 10,
       }}
     >
-      <div className="panel" style={{ padding: '24px 24px 20px' }}>
+      <div className="apikey-shell" style={{ padding: '24px 24px 20px' }}>
         {/* Header */}
         <div style={{
           display: 'flex',
@@ -442,7 +572,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
           gap: 12,
           marginBottom: 16,
         }}>
-          <div>
+          <div style={{ flex: '1 1 380px' }}>
             <h2
               id="api-keys-heading"
               style={{
@@ -457,14 +587,114 @@ export default function ApiKeysSection({ onKeysUpdated }) {
               🔑 API KEYS &amp; FALLBACK CONFIGURATION
             </h2>
             <p style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 14, color: 'var(--dim)', lineHeight: 1.45 }}>
-              Enter your primary and fallback credentials for every external service used in UrbanHeat.
-              If a primary key or project fails or hits quota, the backend automatically switches to its fallback.
+              Configure primary and fallback credentials for every service used in UrbanHeat.
+              Use the official console links on each card to generate keys; if a primary slot fails or hits quota, the backend switches to its fallback automatically.
             </p>
           </div>
-          <span style={slotBadgeStyle('accent')}>
-            SAVED IN backend/.env · NEVER IN BROWSER STORAGE
-          </span>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
+            <span style={slotBadgeStyle('accent')}>
+              SAVED IN backend/.env · NEVER IN BROWSER STORAGE
+            </span>
+            <button
+              type="button"
+              className="btn-accent"
+              aria-expanded={guideOpen}
+              aria-controls="apikey-setup-guide"
+              onClick={() => setGuideOpen((v) => !v)}
+              style={{ padding: '5px 11px', fontSize: 10 }}
+            >
+              {guideOpen ? '▲ HIDE SETUP GUIDE' : '❓ HOW TO GET KEYS'}
+            </button>
+          </div>
         </div>
+
+        {guideOpen && (
+          <div id="apikey-setup-guide" className="apikey-guide-drawer">
+            <div>
+              <div style={{
+                fontFamily: 'Orbitron, monospace',
+                fontSize: 11,
+                fontWeight: 700,
+                color: 'var(--accent)',
+                marginBottom: 7,
+              }}>
+                GOOGLE GEMINI AI · 3-STEP SETUP
+              </div>
+              <ol style={{
+                margin: 0,
+                paddingLeft: 18,
+                fontFamily: 'Rajdhani, sans-serif',
+                fontSize: 13.5,
+                color: 'var(--text)',
+                lineHeight: 1.5,
+              }}>
+                <li>
+                  Open{' '}
+                  <a
+                    href="https://aistudio.google.com/apikey"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="apikey-keyless-doc"
+                  >
+                    <span>Google AI Studio</span>
+                    <ExternalArrowIcon />
+                  </a>{' '}
+                  and create an API key in your project.
+                </li>
+                <li>Optionally create a second key on a separate billing/quota project for automatic fallback.</li>
+                <li>Paste both keys below and click <strong style={{ color: 'var(--text-bright)' }}>Save API Keys</strong>.</li>
+              </ol>
+            </div>
+
+            <div>
+              <div style={{
+                fontFamily: 'Orbitron, monospace',
+                fontSize: 11,
+                fontWeight: 700,
+                color: '#fdba74',
+                marginBottom: 7,
+              }}>
+                GOOGLE EARTH ENGINE · 3-STEP SETUP
+              </div>
+              <ol style={{
+                margin: 0,
+                paddingLeft: 18,
+                fontFamily: 'Rajdhani, sans-serif',
+                fontSize: 13.5,
+                color: 'var(--text)',
+                lineHeight: 1.5,
+              }}>
+                <li>
+                  Register a Cloud Project in the{' '}
+                  <a
+                    href="https://console.cloud.google.com/earth-engine/configuration"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="apikey-keyless-doc"
+                  >
+                    <span>Earth Engine Console</span>
+                    <ExternalArrowIcon />
+                  </a>{' '}
+                  (enable the Earth Engine API).
+                </li>
+                <li>Copy the Cloud Project ID (and an optional backup Project ID) into the fields below.</li>
+                <li>
+                  Authorize local credentials via <code className="mono" style={{ fontSize: 11 }}>earthengine authenticate</code> (
+                  <a
+                    href="https://developers.google.com/earth-engine/guides/auth"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="apikey-keyless-doc"
+                  >
+                    <span>Auth CLI Docs</span>
+                    <ExternalArrowIcon />
+                  </a>
+                  ).
+                </li>
+              </ol>
+            </div>
+          </div>
+        )}
 
         {loading && (
           <div style={{ padding: '18px 0', fontFamily: 'Share Tech Mono, monospace', fontSize: 12, color: 'var(--dim)' }}>
@@ -516,19 +746,14 @@ export default function ApiKeysSection({ onKeysUpdated }) {
               gap: 18,
             }}>
               {/* Gemini AI Card */}
-              <div style={{
-                background: 'var(--card)',
-                border: '1px solid var(--border)',
-                borderRadius: 6,
-                padding: 18,
-              }}>
+              <div className="apikey-card apikey-card--gemini">
                 <div style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   flexWrap: 'wrap',
                   gap: 8,
-                  marginBottom: 14,
+                  marginBottom: 12,
                   paddingBottom: 10,
                   borderBottom: '1px solid var(--border-subtle)',
                 }}>
@@ -543,30 +768,33 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                   <span style={slotBadgeStyle(geminiBadge.tone)}>{geminiBadge.text}</span>
                 </div>
 
+                {renderPortalBar(geminiLinks, false)}
                 {renderSecretField('gemini_api_key', 'AIza... (Primary Gemini API key)')}
                 {renderSecretField('gemini_fallback_api_key', 'AIza... (Fallback Gemini API key)')}
 
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: '1fr 1fr',
-                  gap: 10,
-                  marginTop: 6,
-                }}>
+                <div
+                  className="apikey-model-grid"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: 10,
+                    marginTop: 6,
+                  }}
+                >
                   {renderModelField('gemini_model', 'Primary Model', 'GEMINI_MODEL')}
                   {renderModelField('gemini_fallback_model', 'Fallback Model', 'GEMINI_FALLBACK_MODEL')}
                 </div>
               </div>
 
               {/* Google Earth Engine Card */}
-              <div style={{
-                background: 'var(--card)',
-                border: '1px solid var(--border)',
-                borderRadius: 6,
-                padding: 18,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-              }}>
+              <div
+                className="apikey-card apikey-card--gee"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                }}
+              >
                 <div>
                   <div style={{
                     display: 'flex',
@@ -574,12 +802,12 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                     alignItems: 'center',
                     flexWrap: 'wrap',
                     gap: 8,
-                    marginBottom: 14,
+                    marginBottom: 12,
                     paddingBottom: 10,
                     borderBottom: '1px solid var(--border-subtle)',
                   }}>
                     <div>
-                      <div style={{ fontFamily: 'Orbitron, monospace', fontSize: 13, fontWeight: 700, color: 'var(--accent)' }}>
+                      <div style={{ fontFamily: 'Orbitron, monospace', fontSize: 13, fontWeight: 700, color: '#fdba74' }}>
                         🛰️ GOOGLE EARTH ENGINE
                       </div>
                       <div style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 13, color: 'var(--dim)' }}>
@@ -589,6 +817,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                     <span style={slotBadgeStyle(geeBadge.tone)}>{geeBadge.text}</span>
                   </div>
 
+                  {renderPortalBar(geeLinks, true)}
                   {renderSecretField('gee_project', 'my-gcp-earth-engine-project')}
                   {renderSecretField('gee_fallback_project', 'my-backup-gee-project')}
                 </div>
@@ -610,8 +839,18 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                   Earth Engine also requires host OAuth credentials via{' '}
                   <code className="mono" style={{ fontSize: 11, color: 'var(--text-bright)' }}>
                     earthengine authenticate
-                  </code>
-                  . If unset or unauthenticated, the platform runs in Scientific Fallback Demo Mode.
+                  </code>{' '}
+                  (
+                  <a
+                    href="https://developers.google.com/earth-engine/guides/auth"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="apikey-keyless-doc"
+                  >
+                    <span>Auth Docs</span>
+                    <ExternalArrowIcon />
+                  </a>
+                  ). If unset or unauthenticated, the platform runs in Scientific Fallback Demo Mode.
                 </div>
               </div>
             </div>
@@ -638,6 +877,7 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                 </label>
                 <input
                   id="apikey-admin-token"
+                  className="apikey-input"
                   type="password"
                   value={adminToken}
                   onChange={(e) => setAdminToken(e.target.value)}
@@ -645,7 +885,6 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                   autoComplete="off"
                   spellCheck={false}
                   disabled={!writable || busy}
-                  style={INPUT_STYLE}
                 />
               </div>
             )}
@@ -724,43 +963,54 @@ export default function ApiKeysSection({ onKeysUpdated }) {
                 gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
                 gap: 10,
               }}>
-                {(statusData.keyless_services || []).map((svc) => (
-                  <div
-                    key={svc.id}
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: 4,
-                      background: 'rgba(7,17,31,0.55)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 6,
-                      marginBottom: 3,
-                    }}>
-                      <span style={{ fontFamily: 'Orbitron, monospace', fontSize: 10, color: 'var(--text-bright)' }}>
-                        {svc.name}
-                      </span>
-                      <span style={{
-                        fontFamily: 'Share Tech Mono, monospace',
-                        fontSize: 9,
-                        color: 'var(--ok)',
-                        border: '1px solid rgba(16,185,129,0.4)',
-                        padding: '1px 6px',
-                        borderRadius: 10,
-                        whiteSpace: 'nowrap',
-                      }}>
-                        NO KEY REQUIRED
-                      </span>
+                {(statusData.keyless_services || []).map((svc) => {
+                  const docUrl = svc.docs_url || DEFAULT_KEYLESS_DOCS[svc.id]
+                  return (
+                    <div key={svc.id} className="apikey-keyless-card">
+                      <div>
+                        <div style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 6,
+                          marginBottom: 4,
+                        }}>
+                          <span style={{ fontFamily: 'Orbitron, monospace', fontSize: 10, color: 'var(--text-bright)' }}>
+                            {svc.name}
+                          </span>
+                          <span style={{
+                            fontFamily: 'Share Tech Mono, monospace',
+                            fontSize: 9,
+                            color: 'var(--ok)',
+                            border: '1px solid rgba(16,185,129,0.4)',
+                            padding: '1px 6px',
+                            borderRadius: 10,
+                            whiteSpace: 'nowrap',
+                          }}>
+                            NO KEY REQUIRED
+                          </span>
+                        </div>
+                        <div style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 12, color: 'var(--dim)', lineHeight: 1.35 }}>
+                          {svc.purpose}
+                        </div>
+                      </div>
+                      {docUrl && (
+                        <div>
+                          <a
+                            href={docUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="apikey-keyless-doc"
+                          >
+                            <BookIcon />
+                            <span>API Docs</span>
+                            <ExternalArrowIcon />
+                          </a>
+                        </div>
+                      )}
                     </div>
-                    <div style={{ fontFamily: 'Rajdhani, sans-serif', fontSize: 12, color: 'var(--dim)', lineHeight: 1.35 }}>
-                      {svc.purpose}
-                    </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             </div>
           </form>

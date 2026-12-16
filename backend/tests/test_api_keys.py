@@ -43,8 +43,29 @@ def test_get_api_keys_returns_masked_status_and_keyless_services(client, monkeyp
     assert slots["gee_fallback_project"]["configured"] is False
     assert slots["gemini_model"]["value"] == "gemini-3.5-flash"
 
-    keyless_ids = {svc["id"] for svc in body["keyless_services"]}
-    assert keyless_ids == {"open_meteo", "osm_nominatim", "basemap_tiles"}
+    keyless_by_id = {svc["id"]: svc for svc in body["keyless_services"]}
+    assert set(keyless_by_id.keys()) == {"open_meteo", "osm_nominatim", "basemap_tiles"}
+    assert keyless_by_id["open_meteo"]["docs_url"] == "https://open-meteo.com/en/docs"
+    assert keyless_by_id["osm_nominatim"]["docs_url"] == "https://nominatim.org/release-docs/latest/api/Overview/"
+    assert keyless_by_id["basemap_tiles"]["docs_url"] == "https://operations.osmfoundation.org/policies/tiles/"
+
+    assert slots["gemini_api_key"]["docs_url"] == "https://aistudio.google.com/apikey"
+    assert slots["gemini_api_key"]["docs_label"] == "Google AI Studio"
+    assert slots["gee_project"]["docs_url"] == "https://console.cloud.google.com/earth-engine/configuration"
+    assert slots["gee_project"]["docs_label"] == "Register GEE Project"
+    assert slots["gemini_model"]["docs_url"] == "https://ai.google.dev/gemini-api/docs/models"
+
+    provider_links = body["provider_links"]
+    assert [lnk["url"] for lnk in provider_links["gemini"]] == [
+        "https://aistudio.google.com/apikey",
+        "https://ai.google.dev/gemini-api/docs/api-key",
+        "https://ai.google.dev/gemini-api/docs/models",
+    ]
+    assert [lnk["url"] for lnk in provider_links["gee"]] == [
+        "https://console.cloud.google.com/earth-engine/configuration",
+        "https://developers.google.com/earth-engine/guides/access",
+        "https://developers.google.com/earth-engine/guides/auth",
+    ]
 
 
 def test_put_api_keys_persists_atomically_preserves_comments_and_clears_caches(client):

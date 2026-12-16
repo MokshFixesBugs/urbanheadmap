@@ -1,20 +1,36 @@
+# Environment & secrets (NEVER commit real keys or project IDs)
+.env
+.env.*
+*.env
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
 # Python
 backend/venv/
 backend/__pycache__/
+**/__pycache__/
 backend/*.pyc
-backend/.env
 *.egg-info/
 
-# GEE credentials (NEVER commit these)
+# GEE & cloud credentials (NEVER commit these)
 ~/.config/earthengine/
 backend/credentials.json
 backend/*.json
+*credentials*.json
+*service-account*.json
+*service_account*.json
+*.pem
+*.key
 
 # Node
 backend/node_modules/
 frontend/node_modules/
 frontend/dist/
-frontend/.env
 
 # OS
 .DS_Store

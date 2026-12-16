@@ -24,12 +24,7 @@ def _load_env():
 
 _load_env()
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL   = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
-GEMINI_URL     = (
-    f"https://generativelanguage.googleapis.com/v1/models/"
-    f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-)
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1/models"
 
 SYSTEM_PROMPT = """You are an urban climatology expert advising city planners and residents
 on reducing Urban Heat Island (UHI) effects. Given a city's real satellite-derived heat data,
@@ -113,7 +108,10 @@ def _build_user_prompt(city_name, data):
 
 def get_gemini_suggestions(city_name: str, data: dict) -> dict:
     """Call Gemini and return parsed JSON cooling suggestions."""
-    if not GEMINI_API_KEY:
+    _load_env()
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+    if not api_key:
         raise RuntimeError(
             "GEMINI_API_KEY is not set. Add it to backend/.env or set the "
             "GEMINI_API_KEY environment variable."
@@ -130,20 +128,25 @@ def get_gemini_suggestions(city_name: str, data: dict) -> dict:
         },
     }).encode("utf-8")
 
+    url = f"{GEMINI_API_BASE}/{model}:generateContent"
     req = urllib.request.Request(
-        GEMINI_URL,
+        url,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        body = e.read().decode("utf-8", errors="replace").replace(api_key, "[REDACTED]")
         raise RuntimeError(f"Gemini API error {e.code}: {body[:500]}")
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Gemini request failed: {e.reason}")
+        reason = str(e.reason).replace(api_key, "[REDACTED]")
+        raise RuntimeError(f"Gemini request failed: {reason}")
 
     try:
         text = result["candidates"][0]["content"]["parts"][0]["text"]

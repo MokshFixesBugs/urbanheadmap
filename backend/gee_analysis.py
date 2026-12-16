@@ -1,11 +1,37 @@
+import os
 import ee
 import numpy as np
 import random
 
+
+def _load_env():
+    """Load key=value pairs from backend/.env into os.environ (without overriding)."""
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+_load_env()
+
+
 # ── GEE initialisation ────────────────────────────────────────────────────────
 def initialize_gee():
+    _load_env()
+    project_id = os.environ.get("GEE_PROJECT", "").strip()
+    if not project_id:
+        raise RuntimeError(
+            "GEE_PROJECT is not set. Copy backend/.env.example to backend/.env "
+            "and set GEE_PROJECT to your Google Cloud Earth Engine project ID."
+        )
     try:
-        ee.Initialize(project='urbanheatguard-516713')
+        ee.Initialize(project=project_id)
     except ee.EEException as e:
         raise RuntimeError(f"GEE initialization failed: {e}. "
                            "Run 'earthengine authenticate' in your terminal first.")

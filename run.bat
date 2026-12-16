@@ -95,8 +95,8 @@ if errorlevel 1 (
 )
 
 if not exist ".env" (
-    echo [WARN] backend\.env not found - the Gemini AI advisory will not work.
-    echo        Create backend\.env containing:  GEMINI_API_KEY=your_key_here
+    echo [WARN] backend\.env not found - copy backend\.env.example to backend\.env
+    echo        and set GEE_PROJECT=your_gee_project_id and GEMINI_API_KEY=your_key_here
     echo.
 )
 

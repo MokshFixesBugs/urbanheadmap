@@ -95,15 +95,17 @@ python -c "import ee; ee.Authenticate()"
 
 Sign in with the Google account that has GEE access.
 
-#### Set your GEE Project ID
+#### Configure Environment Variables (`backend/.env`)
 
-Open `backend/gee_analysis.py` and replace:
+Copy `backend/.env.example` to `backend/.env` (never commit `backend/.env`) and fill in your own credentials:
 
-```python
-ee.Initialize(project='your-gee-project-id')
+```env
+GEE_PROJECT=your-gee-project-id
+GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-3.5-flash
 ```
 
-with your actual project ID from [Google Cloud Console](https://console.cloud.google.com).
+Get your project ID from [Google Cloud Console](https://console.cloud.google.com).
 
 #### Start the Flask server
 

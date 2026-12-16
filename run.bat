@@ -128,7 +128,7 @@ if not exist "%VENV_PY%" (
     )
 )
 
-"%VENV_PY%" -c "import fastapi, uvicorn, pydantic, pydantic_settings, httpx, ee, geopy, numpy, scipy, google.genai, dotenv, slowapi" >nul 2>&1
+"%VENV_PY%" -c "import fastapi, uvicorn, pydantic, pydantic_settings, httpx, ee, geopy, numpy, scipy, google.genai, dotenv, slowapi, reportlab, PIL" >nul 2>&1
 if errorlevel 1 (
     echo [Backend] Installing Python dependencies from requirements.txt...
     "%VENV_PY%" -m pip install --upgrade pip >nul 2>&1

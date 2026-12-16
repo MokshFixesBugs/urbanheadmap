@@ -15,6 +15,7 @@ import MitigationSimulator from '../components/MitigationSimulator'
 import CityComparison from '../components/CityComparison'
 import GeminiSuggestions from '../components/GeminiSuggestions'
 import PDFExportButton from '../components/PDFExportButton'
+import PrintableReport from '../components/PrintableReport'
 import SeasonalComparison from '../components/SeasonalComparison'
 import { buildAndCopyShareLink } from '../utils/shareLink'
 import { addSearchHistory, getSearchHistory } from '../utils/storage'
@@ -55,6 +56,16 @@ function ResultsDashboard({ city }) {
   const [sugLoading, setSugLoading] = useState(false)
   const [sugError, setSugError] = useState(null)
   const [history, setHistory] = useState(() => getSearchHistory())
+  const [seasonalMeta, setSeasonalMeta] = useState(null)
+  const [simScenario, setSimScenario] = useState({ greenPct: 0, roofPct: 0, waterPct: 0 })
+
+  const handleSeasonalLoaded = useCallback((meta) => {
+    setSeasonalMeta(meta)
+  }, [])
+
+  const handleScenarioChange = useCallback((nextScenario) => {
+    setSimScenario(nextScenario)
+  }, [])
 
   const activeControllerRef = useRef(null)
   const sugControllerRef = useRef(null)
@@ -181,6 +192,7 @@ function ResultsDashboard({ city }) {
 
   return (
     <div id="results-root" style={{ minHeight: '100vh', padding: '22px 20px', maxWidth: 1180, margin: '0 auto' }}>
+      <div className="screen-only">
       {/* Top Bar */}
       <div style={{
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
@@ -203,7 +215,11 @@ function ResultsDashboard({ city }) {
           <button type="button" onClick={handleShare} className="btn-accent" style={{ padding: '8px 12px', fontSize: 10 }}>
             {shareState === 'copied' ? '✅ COPIED' : shareState === 'failed' ? '⚠️ COPY FAILED' : '🔗 SHARE'}
           </button>
-          <PDFExportButton city={city} />
+          <PDFExportButton
+            city={city}
+            seasonalYear={seasonalMeta?.year ?? null}
+            scenario={simScenario}
+          />
         </div>
 
         {history.filter(c => c !== city).length > 0 && (
@@ -299,7 +315,7 @@ function ResultsDashboard({ city }) {
       </div>
 
       {/* Climate-Regime Seasonal Comparison */}
-      <SeasonalComparison city={city} />
+      <SeasonalComparison city={city} onDataLoaded={handleSeasonalLoaded} />
 
       {/* Real Dual-Layer Thermal Swipe */}
       <Suspense fallback={
@@ -326,6 +342,7 @@ function ResultsDashboard({ city }) {
         builtUpAreaKm2={data.provenance?.built_up_area_km2 ?? 120}
         avgNdvi={data.avg_ndvi}
         humidityPct={data.weather?.relative_humidity_pct ?? 55}
+        onScenarioChange={handleScenarioChange}
       />
 
       {/* Prioritized Mitigation Interventions */}
@@ -356,6 +373,16 @@ function ResultsDashboard({ city }) {
       }}>
         Urban Heat Island Intelligence v2.0 • Landsat 8+9 C2 L2, ESA WorldCover, MODIS, GHSL &amp; Open-Meteo • {new Date().getFullYear()}
       </div>
+      </div>
+
+      <PrintableReport
+        city={city}
+        data={data}
+        trendMeta={trendMeta}
+        seasonalMeta={seasonalMeta}
+        suggestions={suggestions}
+        scenario={simScenario}
+      />
     </div>
   )
 }

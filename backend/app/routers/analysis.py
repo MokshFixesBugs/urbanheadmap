@@ -299,13 +299,8 @@ async def inspect_pixel(
     return await asyncio.to_thread(provider.inspect_point, city_info, lat, lng, tile_meta)
 
 
-@router.get("/api/trend", response_model=TrendResponse)
-@limiter.limit("20/minute")
-async def historical_trend(
-    request: Request,
-    city: str = Query(..., min_length=1, max_length=160),
-):
-    """Return real multi-year Urban / Suburban / Green Belt LST trend (2015–present)."""
+async def run_historical_trend(city: str) -> dict:
+    """Return cached or freshly computed multi-year Urban / Suburban / Green Belt LST trend."""
     clean = _require_city(city)
     provider = get_satellite_provider()
     cache = get_cache()
@@ -328,14 +323,18 @@ async def historical_trend(
     return res
 
 
-@router.get("/api/seasonal", response_model=SeasonalResponse)
+@router.get("/api/trend", response_model=TrendResponse)
 @limiter.limit("20/minute")
-async def seasonal_comparison(
+async def historical_trend(
     request: Request,
     city: str = Query(..., min_length=1, max_length=160),
-    year: int = Query(2024, ge=2015),
 ):
-    """Return hemisphere/climate-aware seasonal LST, rural SUHI, and NDVI comparison."""
+    """Return real multi-year Urban / Suburban / Green Belt LST trend (2015–present)."""
+    return await run_historical_trend(city)
+
+
+async def run_seasonal_comparison(city: str, year: int = 2024) -> dict:
+    """Return cached or freshly computed hemisphere/climate-aware seasonal comparison."""
     current_year = datetime.now(timezone.utc).year
     if year > current_year:
         raise HTTPException(
@@ -363,6 +362,17 @@ async def seasonal_comparison(
     res = await asyncio.to_thread(provider.get_seasonal_data, city_info, year)
     cache.set("seasonal", key, res, settings.seasonal_ttl_s)
     return res
+
+
+@router.get("/api/seasonal", response_model=SeasonalResponse)
+@limiter.limit("20/minute")
+async def seasonal_comparison(
+    request: Request,
+    city: str = Query(..., min_length=1, max_length=160),
+    year: int = Query(2024, ge=2015),
+):
+    """Return hemisphere/climate-aware seasonal LST, rural SUHI, and NDVI comparison."""
+    return await run_seasonal_comparison(city, year)
 
 
 @router.get("/api/compare", response_model=CompareResponse)

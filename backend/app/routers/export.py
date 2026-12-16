@@ -1,15 +1,27 @@
-"""Scientific GeoJSON and CSV data export endpoints."""
+"""Scientific GeoJSON, CSV, and publication-grade PDF report export endpoints."""
+import asyncio
 import csv
+from datetime import datetime, timezone
 import io
 import json
-from typing import Any
+import logging
+import re
+from typing import Any, Optional
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.limiter import limiter
-from app.routers.analysis import _require_city, run_full_analysis
+from app.routers.analysis import (
+    _require_city,
+    run_full_analysis,
+    run_historical_trend,
+    run_seasonal_comparison,
+)
+from app.services.gemini_service import build_rule_based_advisory, get_cooling_advisory
 from app.services.geocoding import slugify_city
+from app.services.pdf_report import build_uhi_pdf_report
 
+logger = logging.getLogger("uhi.export")
 router = APIRouter(tags=["export"])
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -126,4 +138,93 @@ async def export_csv(request: Request, city: str = Query(..., min_length=1, max_
         content=buf.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="uhi_{slug}.csv"'},
+    )
+
+
+@router.get("/api/export/pdf")
+@limiter.limit("15/minute")
+async def export_pdf(
+    request: Request,
+    city: str = Query(..., min_length=1, max_length=160),
+    year: Optional[int] = Query(None, ge=2015),
+    green_pct: float = Query(0.0, ge=0.0, le=50.0),
+    roof_pct: float = Query(0.0, ge=0.0, le=80.0),
+    water_pct: float = Query(0.0, ge=0.0, le=30.0),
+    inline: bool = Query(False),
+):
+    """Generate and return a publication-grade multi-page vector PDF UHI assessment report."""
+    clean_city = _require_city(city)
+    current_year = datetime.now(timezone.utc).year
+    target_year = min(2024, current_year) if year is None else year
+    if target_year > current_year:
+        raise HTTPException(
+            status_code=422,
+            detail=f"year must be less than or equal to {current_year}",
+        )
+
+    analysis = await run_full_analysis(clean_city)
+    raw_short = (clean_city.split(",")[0] or analysis.get("city") or "city").strip()
+    short_slug = re.sub(r"[^a-z0-9]+", "-", raw_short.lower()).strip("-")[:40]
+    slug = short_slug or analysis.get("city_slug") or slugify_city(clean_city)
+
+    async def _fetch_advisory() -> dict:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    get_cooling_advisory,
+                    clean_city,
+                    analysis,
+                    trusted_server_data=True,
+                    force_refresh=False,
+                ),
+                timeout=18.0,
+            )
+        except Exception as exc:
+            logger.warning("PDF export falling back to rule-based advisory for %s: %s", clean_city, exc)
+            return {"suggestions": build_rule_based_advisory(clean_city, analysis)}
+
+    trend_res, seasonal_res, adv_res = await asyncio.gather(
+        run_historical_trend(clean_city),
+        run_seasonal_comparison(clean_city, target_year),
+        _fetch_advisory(),
+        return_exceptions=True,
+    )
+
+    trend = trend_res if isinstance(trend_res, dict) else None
+    seasonal = seasonal_res if isinstance(seasonal_res, dict) else None
+    advisory_payload = (
+        adv_res.get("suggestions")
+        if isinstance(adv_res, dict) and isinstance(adv_res.get("suggestions"), dict)
+        else build_rule_based_advisory(clean_city, analysis)
+    )
+
+    if isinstance(trend_res, Exception):
+        logger.warning("PDF export continuing without trend data for %s: %s", clean_city, trend_res)
+    if isinstance(seasonal_res, Exception):
+        logger.warning("PDF export continuing without seasonal data for %s: %s", clean_city, seasonal_res)
+    if isinstance(adv_res, Exception):
+        logger.warning("PDF export continuing without advisory data for %s: %s", clean_city, adv_res)
+
+    custom_sim_inputs = (
+        {"green_pct": green_pct, "roof_pct": roof_pct, "water_pct": water_pct}
+        if (green_pct > 0 or roof_pct > 0 or water_pct > 0)
+        else None
+    )
+
+    pdf_bytes = await asyncio.to_thread(
+        build_uhi_pdf_report,
+        analysis,
+        trend,
+        seasonal,
+        advisory_payload,
+        custom_simulation_inputs=custom_sim_inputs,
+    )
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="uhi_{slug}_report.pdf"',
+            "Cache-Control": "no-store",
+        },
     )

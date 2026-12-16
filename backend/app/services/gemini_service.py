@@ -22,7 +22,8 @@ day/night SUHI, surface albedo, vegetation NDVI, ambient weather, and population
 - Classify risk from LST: <32C LOW, 32-38C MODERATE, 38-45C HIGH, >45C CRITICAL.
 - Explain specific physical drivers (canyon geometry, low albedo, sparse canopy, waste heat, population density).
 - Provide concrete, concise immediate actions (<12 words), medium/long-term infrastructure upgrades, and zoning/policy measures.
-- Keep recommendations scientifically grounded and directly tied to the supplied metrics."""
+- Keep recommendations scientifically grounded and directly tied to the supplied metrics.
+- Write in plain, direct technical prose; avoid generic clichés, promotional hype, emojis, or filler transitions."""
 
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
@@ -33,7 +34,10 @@ def _clean_text(val: Any, max_len: int, default: str = "") -> str:
     cleaned = _CONTROL_CHARS_RE.sub(" ", str(val)).strip()
     if not cleaned:
         return default
-    return cleaned[:max_len]
+    if len(cleaned) <= max_len:
+        return cleaned
+    clipped = cleaned[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return clipped or cleaned[:max_len]
 
 
 def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
@@ -92,7 +96,7 @@ def _sanitize_advisory_data(data: Optional[dict]) -> dict:
                 "ndvi": _safe_float(item.get("ndvi")),
                 "albedo": _safe_float(item.get("albedo")),
                 "pop_density": _safe_float(item.get("pop_density")),
-                "reason": _clean_text(item.get("reason"), 240, ""),
+                "reason": _clean_text(item.get("reason"), 420, ""),
             }
         )
 
@@ -192,6 +196,84 @@ def build_rule_based_advisory(city_name: str, data: dict) -> dict:
             f"street tree canopy and high-SRI roofs in top hotspots can yield rapid localized relief."
         )
 
+    zone_playbooks: dict[str, tuple[list[str], list[str], list[str]]] = {
+        "Industrial": (
+            [
+                "Shift heavy yard work and loading schedules outside 11:00–16:00 peak.",
+                "Install misted rest shelters and drinking stations near shift gates.",
+                "Audit rooftop exhaust plumes and outdoor storage heat exposure.",
+            ],
+            [
+                "Coat metal and concrete warehouse roofs with SRI >= 82 reflective membranes.",
+                "Replace dark asphalt staging yards with high-albedo concrete or gravel.",
+            ],
+            [
+                "Require reflective roof standards on industrial renewal and expansion permits.",
+                "Offer utility rebates for rooftop solar canopies shading active sheds.",
+            ],
+        ),
+        "CBD": (
+            [
+                "Deploy temporary shade canopies at major transit interchanges and crossings.",
+                "Extend air-conditioned public lobby and cooling-center hours during advisories.",
+                "Redirect peak delivery idling away from narrow street canyons.",
+            ],
+            [
+                "Retrofit flat commercial podiums with cool roofs or irrigated green decks.",
+                "Plant narrow-crown shade trees in structural soil trenches along sidewalks.",
+            ],
+            [
+                "Enforce step-back massing and sky-view rules along ventilation corridors.",
+                "Mandate minimum SRI >= 82 on commercial reroofing permits.",
+            ],
+        ),
+        "Residential": (
+            [
+                "Open neighborhood cooling rooms and shaded hydration points from 11:00–16:00.",
+                "Issue targeted heat alerts to elderly residents and informal rooftop housing.",
+                "Shade schoolyards, bus stops, and local market lanes with UV fabric sails.",
+            ],
+            [
+                "Subsidize white elastomeric roof coatings for dense low-rise masonry blocks.",
+                "Plant drought-tolerant native shade trees along residential footpaths.",
+            ],
+            [
+                "Tie municipal tree-planting budgets to neighborhoods scoring >70 on Heat-Equity Risk.",
+                "Adopt passive cross-ventilation and shading standards in housing codes.",
+            ],
+        ),
+        "Parks": (
+            [
+                "Schedule early-morning soil irrigation to sustain midday evaporative cooling.",
+                "Add shaded seating and drinking water kiosks along exposed park edges.",
+                "Protect existing mature trees from heat stress and root compaction.",
+            ],
+            [
+                "Restore bare soil patches with multi-layered native canopy and groundcover.",
+                "Buffer heat advection from adjacent arterials using dense perimeter tree belts.",
+            ],
+            [
+                "Enforce no-net-loss canopy rules and protect permeable open space from paving.",
+                "Link neighborhood parks into continuous shaded greenways.",
+            ],
+        ),
+        "Suburban": (
+            [
+                "Shade exposed transit stops, parking corridors, and pedestrian connectors.",
+                "Coordinate outdoor construction hours to avoid afternoon radiant peaks.",
+                "Expand neighborhood heat-health outreach during dry pre-monsoon spells.",
+            ],
+            [
+                "Convert bare lots and wide asphalt shoulders into bioswales and tree strips.",
+                "Use high-albedo sealants on commercial parking lots and feeder roads.",
+            ],
+            [
+                "Require minimum tree-canopy ratios in new suburban subdivision approvals.",
+                "Incentivize cool-roof adoption for single-family and low-rise builders.",
+            ],
+        ),
+    }
+
     advisories = []
     for h in safe["hotspots"][:5]:
         lst_val = h["lst"] if h.get("lst") is not None else peak
@@ -200,6 +282,7 @@ def build_rule_based_advisory(city_name: str, data: dict) -> dict:
         lat_val = h["lat"] if h.get("lat") is not None else safe["lat"]
         lng_val = h["lng"] if h.get("lng") is not None else safe["lng"]
         reason = h["reason"] or f"Dense {zone} impervious fabric with low albedo absorbs peak solar radiation."
+        imm, infra, pol = zone_playbooks.get(zone, zone_playbooks["Residential"])
         advisories.append(
             {
                 "location": loc,
@@ -209,19 +292,9 @@ def build_rule_based_advisory(city_name: str, data: dict) -> dict:
                 "temperature": f"{lst_val:.1f}°C",
                 "risk": _risk_for_lst(lst_val),
                 "reason": reason,
-                "immediate_actions": [
-                    "Activate shaded hydration and cooling stations during 11:00–16:00 peak.",
-                    "Shift outdoor municipal labor and heavy transit schedules earlier.",
-                    "Deploy temporary shade sails across exposed pedestrian crossings.",
-                ],
-                "infrastructure": [
-                    "Apply high-SRI elastomeric cool-roof coatings on flat slabs.",
-                    "Plant drought-tolerant native shade trees in sidewalk pits.",
-                ],
-                "policy": [
-                    "Mandate minimum SRI ≥ 82 for new commercial and industrial roofs.",
-                    "Establish heat-equity canopy targets tied to neighborhood risk scores.",
-                ],
+                "immediate_actions": list(imm),
+                "infrastructure": list(infra),
+                "policy": list(pol),
             }
         )
 

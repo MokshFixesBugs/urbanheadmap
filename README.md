@@ -102,3 +102,4 @@ npm run build
 | `/api/suggest` | `POST` | Structured Gemini AI / rule-based cooling advisories |
 | `/api/export/geojson?city=` | `GET` | RFC 7946 GeoJSON study extent + hotspot export |
 | `/api/export/csv?city=` | `GET` | RFC 4180 CSV thermal & hotspot report export |
+| `/api/export/pdf?city=` | `GET` | Publication-grade multi-page vector PDF assessment report (optional `year`, `green_pct`, `roof_pct`, `water_pct`, `inline`) |

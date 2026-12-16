@@ -94,6 +94,7 @@ export default function MitigationSimulator({
   builtUpAreaKm2 = 120,
   avgNdvi = 0.2,
   humidityPct = 55,
+  onScenarioChange,
 }) {
   const [prevCity, setPrevCity] = useState(cityName)
   const [greenPct, setGreenPct] = useState(0)
@@ -110,9 +111,21 @@ export default function MitigationSimulator({
     setResult(null)
   }
 
-  const updateGreen = (val) => { setGreenPct(val); setResult(null) }
-  const updateRoof = (val) => { setRoofPct(val); setResult(null) }
-  const updateWater = (val) => { setWaterPct(val); setResult(null) }
+  const updateGreen = (val) => {
+    setGreenPct(val)
+    setResult(null)
+    onScenarioChange?.({ greenPct: val, roofPct, waterPct })
+  }
+  const updateRoof = (val) => {
+    setRoofPct(val)
+    setResult(null)
+    onScenarioChange?.({ greenPct, roofPct: val, waterPct })
+  }
+  const updateWater = (val) => {
+    setWaterPct(val)
+    setResult(null)
+    onScenarioChange?.({ greenPct, roofPct, waterPct: val })
+  }
 
   // Synced EPA / Santamouris diminishing-returns preview matching backend mitigation_engine.py
   const vegDeficit = Math.max(0.65, Math.min(1.25, 1.15 - avgNdvi))

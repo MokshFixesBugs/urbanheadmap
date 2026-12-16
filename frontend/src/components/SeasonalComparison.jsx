@@ -24,7 +24,7 @@ const SEASON_ICONS = {
 const currentYear = new Date().getFullYear()
 const YEAR_OPTIONS = Array.from({ length: Math.max(1, currentYear - 2015 + 1) }, (_, i) => 2015 + i)
 
-export default function SeasonalComparison({ city }) {
+export default function SeasonalComparison({ city, onDataLoaded }) {
   const [seasons, setSeasons] = useState([])
   const [regime, setRegime] = useState('')
   const [loading, setLoading] = useState(true)
@@ -46,10 +46,15 @@ export default function SeasonalComparison({ city }) {
       setSeasons(res.seasons || [])
       setRegime(res.climate_regime || '')
       setLoading(false)
+      onDataLoaded?.({
+        year,
+        climate_regime: res.climate_regime || '',
+        seasons: res.seasons || [],
+      })
     }
     load()
     return () => { controller.abort() }
-  }, [city, year])
+  }, [city, year, onDataLoaded])
 
   const radarData = seasons.map(s => ({
     season: `${SEASON_ICONS[s.season] || '🌍'} ${s.season}`,

@@ -190,3 +190,78 @@ export const getGeminiSuggestions = async (
 
 export const getExportUrl = (format, city) =>
   `/api/export/${format}?city=${encodeURIComponent(city)}`
+
+export const getPdfReportUrl = (
+  city,
+  { year = null, greenPct = 0, roofPct = 0, waterPct = 0, inline = false } = {}
+) => {
+  const params = new URLSearchParams({ city })
+  if (year != null) params.set('year', String(year))
+  if (Number(greenPct) > 0) params.set('green_pct', String(Number(greenPct)))
+  if (Number(roofPct) > 0) params.set('roof_pct', String(Number(roofPct)))
+  if (Number(waterPct) > 0) params.set('water_pct', String(Number(waterPct)))
+  if (inline) params.set('inline', 'true')
+  return `/api/export/pdf?${params.toString()}`
+}
+
+const parseDispositionFilename = (headerVal, fallbackCity) => {
+  if (typeof headerVal === 'string') {
+    const match = headerVal.match(/filename="?([^";\r\n]+)"?/i)
+    if (match?.[1]) return match[1].trim()
+  }
+  const slug = String(fallbackCity || 'city')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'city'
+  return `uhi_${slug}_report.pdf`
+}
+
+export const downloadPdfReport = async (
+  city,
+  { year = null, greenPct = 0, roofPct = 0, waterPct = 0, signal } = {}
+) => {
+  try {
+    const params = { city }
+    if (year != null) params.year = year
+    if (Number(greenPct) > 0) params.green_pct = Number(greenPct)
+    if (Number(roofPct) > 0) params.roof_pct = Number(roofPct)
+    if (Number(waterPct) > 0) params.water_pct = Number(waterPct)
+
+    const res = await api.get('/export/pdf', {
+      params,
+      responseType: 'blob',
+      timeout: 120000,
+      signal,
+    })
+
+    const contentType = String(res.headers?.['content-type'] || '')
+    if (contentType && !contentType.includes('application/pdf')) {
+      let msg = 'Server returned an unexpected response instead of a PDF.'
+      try {
+        const text = await res.data.text()
+        const parsed = JSON.parse(text)
+        if (parsed?.error) msg = parsed.error
+      } catch {
+        // keep fallback message
+      }
+      return { error: true, message: msg }
+    }
+
+    const filename = parseDispositionFilename(res.headers?.['content-disposition'], city)
+    return { error: false, blob: res.data, filename }
+  } catch (err) {
+    if (err?.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text()
+        const parsed = JSON.parse(text)
+        if (parsed?.error) {
+          return { error: true, aborted: false, message: parsed.error }
+        }
+      } catch {
+        // fall through to standard handler
+      }
+    }
+    return handleError(err)
+  }
+}

@@ -109,6 +109,7 @@ if not defined ACTION (
 
 if /I "%ACTION%"=="start" goto :cmd_start
 if /I "%ACTION%"=="stop" goto :cmd_stop
+if /I "%ACTION%"=="toggle" goto :cmd_toggle
 if /I "%ACTION%"=="restart" goto :cmd_restart
 if /I "%ACTION%"=="status" goto :cmd_status
 if /I "%ACTION%"=="test" goto :cmd_test
@@ -136,6 +137,28 @@ exit /b 0
 
 :cmd_stop
 call :print_banner "Stop Project"
+call :do_stop
+if errorlevel 1 goto :fail
+if "%NO_PAUSE%"=="0" pause
+exit /b 0
+
+:cmd_toggle
+set "BE_UP=0"
+set "BE_INFO="
+set "FE_UP=0"
+set "FE_INFO="
+call :check_port_state 5000 BE_UP BE_INFO
+call :check_port_state 5173 FE_UP FE_INFO
+if "%BE_UP%"=="1" goto :cmd_toggle_stop
+if "%FE_UP%"=="1" goto :cmd_toggle_stop
+call :print_banner "Toggle: Start Project"
+call :do_start
+if errorlevel 1 goto :fail
+if "%NO_PAUSE%"=="0" pause
+exit /b 0
+
+:cmd_toggle_stop
+call :print_banner "Toggle: Stop Project"
 call :do_stop
 if errorlevel 1 goto :fail
 if "%NO_PAUSE%"=="0" pause
@@ -327,7 +350,7 @@ echo      API Docs     : http://127.0.0.1:5000/api/docs
 echo.
 call :print_health_summary
 echo.
-echo    Stop anytime via: %C_BOLD%stop.bat%C_RESET%  or  %C_BOLD%run.bat stop%C_RESET%
+echo    Stop anytime via: %C_BOLD%run.bat stop%C_RESET%  or  double-click %C_BOLD%run.bat%C_RESET% ^(Option 2^)
 echo ==========================================================
 exit /b 0
 
@@ -684,11 +707,11 @@ call :print_banner "Usage and Commands"
 echo   run.bat                         Open interactive Control Console (Start/Stop/Status/Test)
 echo   run.bat start [options]         Start Backend (:5000) and Frontend (:5173)
 echo   run.bat stop [--no-pause]       Stop all running UrbanHeat servers ^& console windows
+echo   run.bat toggle [options]        Auto-start if stopped, or stop if running
 echo   run.bat restart [options]       Stop running servers, then start fresh
 echo   run.bat status [--no-pause]     Show Backend/Frontend port status ^& live /api/health
 echo   run.bat test [--no-pause]       Run full Backend pytest ^& Frontend lint/Vitest suite
 echo   run.bat install [--no-pause]    Sync/reinstall Python ^& npm dependencies
-echo   stop.bat [--no-pause]           One-click shortcut for "run.bat stop"
 echo.
 echo   Options:
 echo     --no-browser    Do not open http://localhost:5173 automatically after start

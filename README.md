@@ -49,13 +49,14 @@ LOG_LEVEL=INFO
 
 ## 🚀 Running Locally
 
-### Option A: Windows Control Console (`run.bat` & `stop.bat`)
-Double-click `run.bat` to open the interactive **Control Console** (Start / Stop / Restart / Status & Health Check / Run Tests / Sync Dependencies), or double-click `stop.bat` to cleanly shut down all running servers and console windows.
+### Option A: Windows Control Console (`run.bat`)
+Double-click `run.bat` to open the single-file interactive **Control Console** to **Start**, **Stop**, **Restart**, check **Status & Health**, or run **Tests**.
 
 CLI usage:
 ```bat
 run.bat start [--reload] [--no-browser] [--no-pause]   # Start Backend (:5000) & Frontend (:5173)
-run.bat stop [--no-pause]                               # Stop all UrbanHeat servers & windows (or run stop.bat)
+run.bat stop [--no-pause]                               # Stop all UrbanHeat servers & console windows
+run.bat toggle [--no-browser] [--no-pause]              # Auto-start if stopped, or stop if running
 run.bat restart [--reload] [--no-browser] [--no-pause] # Clean restart
 run.bat status [--no-pause]                             # Check live port PIDs & /api/health
 run.bat test [--no-pause]                               # Run backend pytest + frontend lint & Vitest

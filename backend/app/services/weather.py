@@ -1,7 +1,10 @@
 """Live ambient weather, NOAA Rothfusz Heat Index, and 7-day forecast via Open-Meteo."""
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Optional
+import weakref
 
 import httpx
 
@@ -9,6 +12,29 @@ from app.cache import get_cache, make_key
 from app.config import get_settings
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+_clients_lock = threading.Lock()
+_clients_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return a loop-scoped AsyncClient (avoids cross-loop errors in pytest)."""
+    loop = asyncio.get_running_loop()
+    with _clients_lock:
+        client = _clients_by_loop.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(timeout=8.0)
+            _clients_by_loop[loop] = client
+        return client
+
+
+async def close_weather_clients() -> None:
+    """Close and remove the Open-Meteo AsyncClient for the current event loop."""
+    loop = asyncio.get_running_loop()
+    with _clients_lock:
+        client = _clients_by_loop.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def compute_rothfusz_heat_index_c(temp_c: float, rh_pct: float) -> float:
@@ -76,10 +102,10 @@ async def fetch_weather(
             "forecast_days": 7,
         }
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(OPEN_METEO_URL, params=params)
-                resp.raise_for_status()
-                raw = resp.json()
+            client = _get_http_client()
+            resp = await client.get(OPEN_METEO_URL, params=params)
+            resp.raise_for_status()
+            raw = resp.json()
 
             cur = raw.get("current", {})
             daily = raw.get("daily", {})
@@ -101,9 +127,14 @@ async def fetch_weather(
             tmin = daily.get("temperature_2m_min") or []
             appmax = daily.get("apparent_temperature_max") or []
             forecast = []
-            for d, hi, lo, ap in zip(dates, tmax, tmin, appmax):
+            for i, d in enumerate(dates):
+                if i >= len(tmax) or i >= len(tmin):
+                    break
+                hi = tmax[i]
+                lo = tmin[i]
                 if hi is None or lo is None:
                     continue
+                ap = appmax[i] if i < len(appmax) else None
                 forecast.append(
                     {
                         "date": str(d),

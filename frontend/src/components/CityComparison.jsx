@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { compareCities } from '../api/uhiService'
 
 function Row({ label, v1, v2, unit = '', higherIsBetter = false }) {
@@ -35,23 +35,60 @@ function Row({ label, v1, v2, unit = '', higherIsBetter = false }) {
 }
 
 export default function CityComparison({ baseCity }) {
+  const [prevBaseCity, setPrevBaseCity] = useState(baseCity)
   const [city2, setCity2] = useState('')
+  const [submittedNames, setSubmittedNames] = useState({ c1: baseCity, c2: '' })
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
+  if (prevBaseCity !== baseCity) {
+    setPrevBaseCity(baseCity)
+    setData(null)
+    setError(null)
+    setLoading(false)
+    setSubmittedNames({ c1: baseCity, c2: '' })
+  }
+
+  const reqSeqRef = useRef(0)
+  const controllerRef = useRef(null)
+
+  useEffect(() => {
+    reqSeqRef.current += 1
+    controllerRef.current?.abort()
+  }, [baseCity])
+
+  useEffect(() => {
+    return () => controllerRef.current?.abort()
+  }, [])
+
   const handleCompare = async () => {
-    if (!city2.trim()) return
+    const clean2 = city2.trim()
+    if (!clean2) return
+    const seq = ++reqSeqRef.current
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+
     setLoading(true)
     setError(null)
-    const res = await compareCities(baseCity, city2.trim())
-    if (res.error) setError(res.message)
-    else setData(res)
+    const res = await compareCities(baseCity, clean2, { signal: controller.signal })
+    if (seq !== reqSeqRef.current || res.aborted) return
+    if (res.error) {
+      setError(res.message)
+    } else {
+      setData(res)
+      setSubmittedNames({
+        c1: res.city1?.city || baseCity,
+        c2: res.city2?.city || clean2,
+      })
+    }
     setLoading(false)
   }
 
   const d1 = data?.city1
   const d2 = data?.city2
+  const delta = d1 && d2 ? Math.abs(d1.uhi_intensity - d2.uhi_intensity) : 0
 
   return (
     <div className="panel" style={{ padding: 24, marginBottom: 24 }}>
@@ -86,8 +123,9 @@ export default function CityComparison({ baseCity }) {
       {d1 && d2 && (
         <>
           <div style={{ fontFamily: 'Share Tech Mono', fontSize: 12, color: 'var(--heat2)', textAlign: 'center', marginBottom: 14 }}>
-            {d1.city} daytime SUHI is {Math.abs(d1.uhi_intensity - d2.uhi_intensity).toFixed(2)}°C
-            {d1.uhi_intensity > d2.uhi_intensity ? ' higher' : ' lower'} than {d2.city}
+            {d1.uhi_intensity === d2.uhi_intensity
+              ? `${d1.city} daytime SUHI matches ${d2.city} (${d1.uhi_intensity}°C)`
+              : `${d1.city} daytime SUHI is ${delta.toFixed(2)}°C ${d1.uhi_intensity > d2.uhi_intensity ? 'higher' : 'lower'} than ${d2.city}`}
           </div>
 
           <div style={{ overflowX: 'auto' }}>
@@ -98,10 +136,10 @@ export default function CityComparison({ baseCity }) {
                     METRIC
                   </th>
                   <th style={{ padding: '8px 12px', textAlign: 'center', fontFamily: 'Orbitron', fontSize: 11, color: 'var(--accent)', borderBottom: '1px solid var(--border)' }}>
-                    {baseCity}
+                    {d1.city || submittedNames.c1}
                   </th>
                   <th style={{ padding: '8px 12px', textAlign: 'center', fontFamily: 'Orbitron', fontSize: 11, color: 'var(--heat3)', borderBottom: '1px solid var(--border)' }}>
-                    {city2}
+                    {d2.city || submittedNames.c2}
                   </th>
                 </tr>
               </thead>

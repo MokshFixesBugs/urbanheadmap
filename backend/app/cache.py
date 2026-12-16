@@ -21,9 +21,10 @@ def make_key(*parts: Any) -> str:
 class CacheStore:
     """Persistent SQLite-backed JSON TTL cache with WAL mode and hit/miss metrics."""
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, max_entries: int = 5_000):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_entries = max(1, int(max_entries))
         self._lock = threading.RLock()
         self._hits = 0
         self._misses = 0
@@ -31,14 +32,15 @@ class CacheStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         return conn
 
     def _init_schema(self) -> None:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS cache_entries (
@@ -86,13 +88,14 @@ class CacheStore:
                 conn.close()
 
     def set(self, namespace: str, key: str, value: Any, ttl_seconds: int) -> None:
-        """Store JSON-serializable value with a TTL in seconds."""
+        """Store JSON-serializable value with a TTL in seconds and bounded capacity."""
         now = time.time()
         expires_at = now + max(1, int(ttl_seconds))
         payload_str = json.dumps(value, default=str, ensure_ascii=False)
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
                 conn.execute(
                     """
                     INSERT INTO cache_entries (namespace, cache_key, payload, created_at, expires_at)
@@ -104,6 +107,17 @@ class CacheStore:
                     """,
                     (namespace, key, payload_str, now, expires_at),
                 )
+                count = conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0]
+                if count > self.max_entries:
+                    excess = count - self.max_entries
+                    conn.execute(
+                        """
+                        DELETE FROM cache_entries WHERE rowid IN (
+                            SELECT rowid FROM cache_entries ORDER BY created_at ASC LIMIT ?
+                        )
+                        """,
+                        (excess,),
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -158,13 +172,17 @@ def get_cache() -> CacheStore:
     global _cache_instance
     with _cache_lock:
         if _cache_instance is None:
-            _cache_instance = CacheStore(get_settings().resolved_cache_path())
+            settings = get_settings()
+            _cache_instance = CacheStore(
+                settings.resolved_cache_path(),
+                max_entries=settings.cache_max_entries,
+            )
         return _cache_instance
 
 
-def reset_cache_for_tests(db_path: Path) -> CacheStore:
+def reset_cache_for_tests(db_path: Path, max_entries: int = 5_000) -> CacheStore:
     """Override singleton CacheStore (intended for pytest fixtures)."""
     global _cache_instance
     with _cache_lock:
-        _cache_instance = CacheStore(db_path)
+        _cache_instance = CacheStore(db_path, max_entries=max_entries)
         return _cache_instance

@@ -1,15 +1,25 @@
 """Unit tests for USGS C2 L2 formulas, Heat Index, OLS regression, NMS, seasons, and mitigation."""
+from datetime import datetime, timezone
+
+import pytest
+
 from app.services.analytics import (
+    LIANG_OLI_BANDS,
     classify_severity_tier,
     compute_heat_risk_score,
+    compute_liang_albedo_oli,
     compute_linear_warming_trend,
     compute_ndvi_lst_regression,
     deduplicate_hotspots_nms,
+    default_trend_years,
     get_climate_seasons,
     haversine_km,
+    next_day_iso,
     normalize_land_cover,
+    scale_landsat_sr,
+    scale_landsat_st_b10_c,
 )
-from app.services.geocoding import compute_geodesic_bbox
+from app.services.geocoding import compute_geodesic_bbox, slugify_city
 from app.services.mitigation_engine import get_mitigation_strategies, simulate_mitigation
 from app.services.weather import classify_heat_stress, compute_rothfusz_heat_index_c
 
@@ -109,3 +119,55 @@ def test_severity_tier_and_risk_score():
     assert classify_severity_tier(6.1) == (5, "Extreme")
     assert classify_severity_tier(0.4) == (1, "Moderate")
     assert 0.0 <= compute_heat_risk_score(4.5, 15000.0, 0.1) <= 100.0
+
+
+def test_liang_oli_helper_excludes_green_band_and_clamps():
+    band_names = [b for b, _ in LIANG_OLI_BANDS]
+    assert band_names == ["SR_B2", "SR_B4", "SR_B5", "SR_B6", "SR_B7"]
+    assert "SR_B3" not in band_names
+    assert round(scale_landsat_st_b10_c(45000), 2) == 29.66
+    rho = scale_landsat_sr(12000)
+    assert round(rho, 4) == 0.13
+    albedo = compute_liang_albedo_oli(rho, rho, rho, rho, rho)
+    assert round(albedo, 4) == round(1.016 * 0.13 - 0.0018, 4)
+    assert compute_liang_albedo_oli(0.0, 0.0, 0.0, 0.0, 0.0) == 0.0
+    assert compute_liang_albedo_oli(1.0, 1.0, 1.0, 1.0, 1.0) == 1.0
+
+
+def test_regression_and_warming_edge_cases():
+    flat_ndvi = [{"ndvi": 0.2, "lst": 38.0 + i * 0.2} for i in range(5)]
+    reg = compute_ndvi_lst_regression(flat_ndvi)
+    assert reg["pearson_r"] == 0.0
+    assert reg["slope"] == 0.0
+    assert reg["r_squared"] == 0.0
+
+    valid_reg = compute_ndvi_lst_regression([{"ndvi": x / 10.0, "lst": 40.0 - 10.0 * (x / 10.0)} for x in range(1, 6)])
+    assert valid_reg["slope"] == pytest.approx(-10.0, abs=1e-3)
+
+    flat_trend = [{"year": 2020 + i, "urban": 36.5} for i in range(5)]
+    rate, p_val = compute_linear_warming_trend(flat_trend)
+    assert rate == 0.0
+    assert p_val == 1.0
+
+    assert compute_linear_warming_trend([{"year": 2024, "urban": 35.0}]) == (None, None)
+
+
+def test_date_helpers_and_slugify_and_bbox_clamping():
+    assert next_day_iso("2024-02-28") == "2024-02-29"
+    assert next_day_iso("2024-12-31") == "2025-01-01"
+
+    years = default_trend_years(19.07, 72.87)
+    assert years[0] == 2015
+    assert years[-1] >= 2025
+
+    s_tokyo = slugify_city("Tokyo, Japan")
+    s_long_1 = slugify_city("Very Long City Name " * 5 + "Alpha")
+    s_long_2 = slugify_city("Very Long City Name " * 5 + "Beta")
+    assert s_tokyo == "tokyo-japan"
+    assert len(s_long_1) <= 64
+    assert s_long_1 != s_long_2
+    assert len(slugify_city("東京")) <= 64
+
+    bbox_anti, area_anti = compute_geodesic_bbox(10.0, 179.95, 9.8, 179.8, 10.2, 180.0)
+    assert -180.0 <= bbox_anti[1] <= bbox_anti[3] <= 180.0
+    assert area_anti >= 1.0

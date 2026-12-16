@@ -1,12 +1,14 @@
-"""Deterministic physics-consistent fallback satellite provider + local PNG tile renderer."""
+"""Deterministic physics-consistent fallback satellite provider + LRU-cached local PNG tile renderer."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib
 import math
 import struct
-import zlib
+import threading
 from typing import Optional
+import zlib
 
 import numpy as np
 
@@ -18,19 +20,32 @@ from app.services.analytics import (
     compute_heat_risk_score,
     compute_linear_warming_trend,
     compute_ndvi_lst_regression,
+    default_trend_years,
     explain_hotspot,
     get_climate_seasons,
     get_peak_summer_window,
     normalize_land_cover,
 )
-from app.services.geocoding import reverse_geocode, slugify_city
+from app.services.geocoding import reverse_geocode, reverse_geocode_with_meta, slugify_city
 
-_WARNING_TEXT = (
-    "Scientific Fallback Demo Mode active: GEE_PROJECT is not configured in backend/.env. "
-    "Values use a deterministic latitude/climate urban-energy model; set GEE_PROJECT to enable live Landsat 8+9, ESA WorldCover, MODIS, and GHSL data."
-)
+_WARNING_MESSAGES = {
+    "gee_unconfigured": (
+        "Scientific Fallback Demo Mode active: GEE_PROJECT is not configured in backend/.env. "
+        "Values use a deterministic latitude/climate urban-energy model; set GEE_PROJECT to enable live Landsat 8+9, ESA WorldCover, MODIS, and GHSL data."
+    ),
+    "forced_fallback": (
+        "Scientific Fallback Demo Mode active: DATA_MODE is set to 'fallback'. "
+        "Values use a deterministic latitude/climate urban-energy model."
+    ),
+    "gee_unavailable": (
+        "Scientific Fallback Demo Mode active: Google Earth Engine credentials are unavailable or unauthenticated; "
+        "serving deterministic urban-energy model telemetry."
+    ),
+}
 
-_ZONE_NAMES = ["CBD", "Industrial", "Residential", "Suburban", "Parks", "Water"]
+_TILE_CACHE_MAX = 512
+_tile_cache_lock = threading.Lock()
+_tile_cache: OrderedDict[tuple, bytes] = OrderedDict()
 
 
 def _city_seed(lat: float, lng: float) -> int:
@@ -41,10 +56,8 @@ def _city_seed(lat: float, lng: float) -> int:
 def _climate_baseline_lst(lat: float, lng: float, rng: np.random.Generator) -> tuple[float, float, bool]:
     """Return (rural_lst_c, day_uhi_c, is_arid_oasis)."""
     abs_lat = abs(lat)
-    # Latitude-based warm-season skin temperature baseline
     base_rural = 35.5 - 0.34 * max(0.0, abs_lat - 12.0) + float(rng.uniform(-1.5, 1.5))
 
-    # Arid subtropical belt cities (e.g., Phoenix, Dubai, Cairo) can exhibit mild daytime oasis or lower daytime SUHI
     is_arid = (18.0 <= abs_lat <= 35.0) and ((-118 <= lng <= -104) or (25 <= lng <= 60))
     if is_arid:
         base_rural += 4.5
@@ -53,6 +66,12 @@ def _climate_baseline_lst(lat: float, lng: float, rng: np.random.Generator) -> t
 
     day_uhi = float(rng.uniform(2.6, 5.8))
     return round(base_rural, 2), round(day_uhi, 2), False
+
+
+def _city_baseline(lat: float, lng: float) -> tuple[float, float, bool]:
+    """Shared deterministic city baseline across analyze, trend, and seasonal endpoints."""
+    rng = np.random.default_rng(_city_seed(lat, lng))
+    return _climate_baseline_lst(lat, lng, rng)
 
 
 def _generate_hotspots_profile(city_info: dict, rng: np.random.Generator, rural_lst: float, urban_lst: float) -> list[dict]:
@@ -104,34 +123,33 @@ def _generate_hotspots_profile(city_info: dict, rng: np.random.Generator, rural_
 
 
 def _evaluate_field_at_point(meta: dict, lat: float, lng: float, period: str = "after") -> dict:
-    """Mathematically consistent spatial thermal/spectral field shared by tiles & /api/inspect."""
+    """Mathematically consistent cos(lat)-scaled spatial thermal/spectral field shared by tiles & /api/inspect."""
     lat_c = float(meta["lat"])
     lng_c = float(meta["lng"])
+    cos_lat = max(math.cos(math.radians(lat_c)), 0.2)
     rural_lst = float(meta["rural_lst"])
     urban_lst = float(meta["urban_lst"])
     hotspots = meta["hotspots"]
 
-    # Base radial urban dome
-    d_center_sq = ((lat - lat_c) / 0.14) ** 2 + ((lng - lng_c) / 0.14) ** 2
+    d_center_sq = ((lat - lat_c) / 0.14) ** 2 + (((lng - lng_c) * cos_lat) / 0.14) ** 2
     urban_dome = math.exp(-d_center_sq)
 
     plume = 0.0
     for idx, h in enumerate(hotspots):
         sigma = 0.032 if idx < 2 else 0.025
-        dsq = ((lat - h["lat"]) / sigma) ** 2 + ((lng - h["lng"]) / sigma) ** 2
+        dsq = ((lat - h["lat"]) / sigma) ** 2 + (((lng - h["lng"]) * cos_lat) / sigma) ** 2
         plume += max(0.0, h["lst"] - urban_lst) * math.exp(-dsq)
 
-    # Cool park pocket west-southwest of center
     park_lat = lat_c - 0.035
-    park_lng = lng_c - 0.045
-    park_cool = 4.2 * math.exp(-(((lat - park_lat) / 0.028) ** 2 + ((lng - park_lng) / 0.028) ** 2))
+    park_lng = lng_c - 0.045 / cos_lat
+    park_cool = 4.2 * math.exp(-(((lat - park_lat) / 0.028) ** 2 + (((lng - park_lng) * cos_lat) / 0.028) ** 2))
 
-    # Subtle deterministic spatial texture
-    wave = 0.45 * math.sin(lat * 85.0) * math.cos(lng * 85.0)
+    wave = 0.45 * math.sin(lat * 85.0) * math.cos(lng * cos_lat * 85.0)
 
     lst = rural_lst + (urban_lst - rural_lst) * urban_dome + plume - park_cool + wave
     if period == "before":
-        lst -= float(meta.get("decade_delta_c") or 0.85)
+        decade_delta_c = float(meta["decade_delta_c"]) if meta.get("decade_delta_c") is not None else 0.85
+        lst -= decade_delta_c
 
     ndvi = float(np.clip(0.54 - 0.36 * urban_dome - 0.08 * min(plume / 3.0, 1.0) + 0.12 * park_cool + 0.03 * wave, -0.05, 0.78))
     albedo = float(np.clip(0.22 - 0.07 * urban_dome + 0.02 * wave, 0.08, 0.36))
@@ -179,7 +197,37 @@ def _encode_rgba_png(rgba: np.ndarray) -> bytes:
 
 
 def render_fallback_tile_png(meta: dict, layer: str, z: int, x: int, y: int, size: int = 128) -> bytes:
-    """Render a crisp 128x128 RGBA PNG slippy map tile for the fallback demo provider."""
+    """Render a crisp 128x128 RGBA PNG slippy map tile with thread-safe LRU caching."""
+    lat_c = float(meta["lat"])
+    lng_c = float(meta["lng"])
+    rural_lst = float(meta["rural_lst"])
+    urban_lst = float(meta["urban_lst"])
+    lmin = float(meta["lst_min"])
+    lmax = float(meta["lst_max"])
+    decade_delta_c = float(meta["decade_delta_c"]) if meta.get("decade_delta_c") is not None else 0.85
+
+    cache_key = (
+        round(lat_c, 5),
+        round(lng_c, 5),
+        tuple(round(float(v), 5) for v in meta["bbox"]),
+        round(rural_lst, 2),
+        round(urban_lst, 2),
+        round(lmin, 1),
+        round(lmax, 1),
+        round(decade_delta_c, 2),
+        len(meta.get("hotspots") or []),
+        layer,
+        int(z),
+        int(x),
+        int(y),
+        int(size),
+    )
+    with _tile_cache_lock:
+        hit = _tile_cache.get(cache_key)
+        if hit is not None:
+            _tile_cache.move_to_end(cache_key)
+            return hit
+
     n_tiles = 2.0 ** z
     px = (np.arange(size, dtype=float) + 0.5) / size
     py = (np.arange(size, dtype=float) + 0.5) / size
@@ -195,62 +243,93 @@ def render_fallback_tile_png(meta: dict, layer: str, z: int, x: int, y: int, siz
     inside = (lat_grid >= south) & (lat_grid <= north) & (lng_grid >= west) & (lng_grid <= east)
 
     if not np.any(inside):
-        return _encode_rgba_png(np.zeros((size, size, 4), dtype=np.uint8))
+        png_bytes = _encode_rgba_png(np.zeros((size, size, 4), dtype=np.uint8))
+    else:
+        cos_lat = max(math.cos(math.radians(lat_c)), 0.2)
+        urban_dome = np.exp(
+            -(((lat_grid - lat_c) / 0.14) ** 2 + (((lng_grid - lng_c) * cos_lat) / 0.14) ** 2)
+        )
+        plume = np.zeros_like(lat_grid)
+        for idx, h in enumerate(meta["hotspots"]):
+            sigma = 0.032 if idx < 2 else 0.025
+            dsq = ((lat_grid - h["lat"]) / sigma) ** 2 + (((lng_grid - h["lng"]) * cos_lat) / sigma) ** 2
+            plume += max(0.0, h["lst"] - urban_lst) * np.exp(-dsq)
 
-    lat_c = float(meta["lat"])
-    lng_c = float(meta["lng"])
-    rural_lst = float(meta["rural_lst"])
-    urban_lst = float(meta["urban_lst"])
+        park_lat = lat_c - 0.035
+        park_lng = lng_c - 0.045 / cos_lat
+        park_cool = 4.2 * np.exp(
+            -(((lat_grid - park_lat) / 0.028) ** 2 + (((lng_grid - park_lng) * cos_lat) / 0.028) ** 2)
+        )
+        wave = 0.45 * np.sin(lat_grid * 85.0) * np.cos(lng_grid * cos_lat * 85.0)
+        lst = rural_lst + (urban_lst - rural_lst) * urban_dome + plume - park_cool + wave
 
-    urban_dome = np.exp(-(((lat_grid - lat_c) / 0.14) ** 2 + ((lng_grid - lng_c) / 0.14) ** 2))
-    plume = np.zeros_like(lat_grid)
-    for idx, h in enumerate(meta["hotspots"]):
-        sigma = 0.032 if idx < 2 else 0.025
-        dsq = ((lat_grid - h["lat"]) / sigma) ** 2 + ((lng_grid - h["lng"]) / sigma) ** 2
-        plume += max(0.0, h["lst"] - urban_lst) * np.exp(-dsq)
+        if layer == "before":
+            lst = lst - decade_delta_c
 
-    park_cool = 4.2 * np.exp(-(((lat_grid - (lat_c - 0.035)) / 0.028) ** 2 + ((lng_grid - (lng_c - 0.045)) / 0.028) ** 2))
-    wave = 0.45 * np.sin(lat_grid * 85.0) * np.cos(lng_grid * 85.0)
-    lst = rural_lst + (urban_lst - rural_lst) * urban_dome + plume - park_cool + wave
+        alpha = np.where(inside, 210, 0).astype(np.uint8)
 
-    if layer == "before":
-        lst = lst - float(meta.get("decade_delta_c") or 0.85)
+        if layer in ("lst", "before", "after"):
+            norm = (lst - lmin) / max(1.0, lmax - lmin)
+            r, g, b = _interpolate_ramp(norm, LST_PALETTE)
+        elif layer == "severity":
+            anom = lst - rural_lst
+            tier_idx = np.zeros(anom.shape, dtype=int)
+            tier_idx = np.where(anom >= 1.0, 1, tier_idx)
+            tier_idx = np.where(anom >= 2.5, 2, tier_idx)
+            tier_idx = np.where(anom >= 4.0, 3, tier_idx)
+            tier_idx = np.where(anom >= 5.5, 4, tier_idx)
+            pal_rgb = np.array([_hex_to_rgb(c) for c in SEVERITY_PALETTE], dtype=np.uint8)
+            r = pal_rgb[tier_idx, 0]
+            g = pal_rgb[tier_idx, 1]
+            b = pal_rgb[tier_idx, 2]
+            alpha = np.where(inside & (anom >= 0.0), 210, 0).astype(np.uint8)
+        elif layer == "ndvi":
+            ndvi = np.clip(
+                0.54 - 0.36 * urban_dome - 0.08 * np.minimum(plume / 3.0, 1.0) + 0.12 * park_cool + 0.03 * wave,
+                -0.2,
+                0.8,
+            )
+            r, g, b = _interpolate_ramp((ndvi + 0.2) / 1.0, ["#ef4444", "#fde047", "#4ade80", "#15803d"])
+        elif layer == "albedo":
+            alb = np.clip(0.22 - 0.07 * urban_dome + 0.02 * wave, 0.05, 0.45)
+            r, g, b = _interpolate_ramp((alb - 0.05) / 0.40, ["#1e1b4b", "#4338ca", "#38bdf8", "#f8fafc"])
+        elif layer == "night_lst":
+            night = (rural_lst - 8.5) + 3.2 * urban_dome + 0.35 * plume + 0.2 * wave
+            nmin = float(meta["night_min"]) if meta.get("night_min") is not None else (lmin - 11.0)
+            nmax = float(meta["night_max"]) if meta.get("night_max") is not None else (lmax - 11.0)
+            r, g, b = _interpolate_ramp((night - nmin) / max(1.0, nmax - nmin), ["#0f172a", "#1d4ed8", "#f97316", "#ef4444"])
+        else:  # vulnerability
+            anom = lst - rural_lst
+            ndvi = np.clip(
+                0.54 - 0.36 * urban_dome - 0.08 * np.minimum(plume / 3.0, 1.0) + 0.12 * park_cool,
+                -0.2,
+                0.8,
+            )
+            pop_density = np.maximum(120.0, 18500.0 * urban_dome * (1.0 - 0.15 * park_cool))
+            anom_norm = np.clip((anom + 1.0) / 8.0, 0.0, 1.0)
+            pop_norm = np.clip(np.log1p(pop_density) / math.log1p(25000.0), 0.0, 1.0)
+            veg_def = np.clip((0.6 - ndvi) / 0.7, 0.0, 1.0)
+            score = (0.50 * anom_norm + 0.30 * pop_norm + 0.20 * veg_def) * 100.0
+            norm = np.clip((score - 10.0) / 80.0, 0.0, 1.0)
+            r, g, b = _interpolate_ramp(norm, ["#0284c7", "#facc15", "#f97316", "#b91c1c"])
 
-    alpha = np.where(inside, 210, 0).astype(np.uint8)
+        rgba = np.stack([r, g, b, alpha], axis=-1)
+        png_bytes = _encode_rgba_png(rgba)
 
-    if layer in ("lst", "before", "after"):
-        lmin, lmax = float(meta["lst_min"]), float(meta["lst_max"])
-        norm = (lst - lmin) / max(1.0, lmax - lmin)
-        r, g, b = _interpolate_ramp(norm, LST_PALETTE)
-    elif layer == "severity":
-        anom = lst - rural_lst
-        norm = np.clip(anom / 6.5, 0.0, 1.0)
-        r, g, b = _interpolate_ramp(norm, SEVERITY_PALETTE)
-        alpha = np.where(inside & (anom >= 0.0), 210, 0).astype(np.uint8)
-    elif layer == "ndvi":
-        ndvi = np.clip(0.54 - 0.36 * urban_dome + 0.12 * park_cool + 0.03 * wave, -0.2, 0.8)
-        r, g, b = _interpolate_ramp((ndvi + 0.2) / 1.0, ["#ef4444", "#fde047", "#4ade80", "#15803d"])
-    elif layer == "albedo":
-        alb = np.clip(0.22 - 0.07 * urban_dome + 0.02 * wave, 0.05, 0.45)
-        r, g, b = _interpolate_ramp((alb - 0.05) / 0.40, ["#1e1b4b", "#4338ca", "#38bdf8", "#f8fafc"])
-    elif layer == "night_lst":
-        night = (rural_lst - 8.5) + 3.2 * urban_dome + 0.35 * plume + 0.2 * wave
-        lmin, lmax = float(meta["lst_min"]) - 11.0, float(meta["lst_max"]) - 11.0
-        r, g, b = _interpolate_ramp((night - lmin) / max(1.0, lmax - lmin), ["#0f172a", "#1d4ed8", "#f97316", "#ef4444"])
-    else:  # vulnerability
-        anom = np.clip((lst - rural_lst) / 8.0, 0.0, 1.0)
-        ndvi = np.clip(0.54 - 0.36 * urban_dome + 0.12 * park_cool, -0.2, 0.8)
-        vuln = 0.55 * anom + 0.25 * urban_dome + 0.20 * np.clip((0.6 - ndvi) / 0.7, 0.0, 1.0)
-        r, g, b = _interpolate_ramp(vuln, ["#0284c7", "#facc15", "#f97316", "#b91c1c"])
-
-    rgba = np.stack([r, g, b, alpha], axis=-1)
-    return _encode_rgba_png(rgba)
+    with _tile_cache_lock:
+        _tile_cache[cache_key] = png_bytes
+        if len(_tile_cache) > _TILE_CACHE_MAX:
+            _tile_cache.popitem(last=False)
+    return png_bytes
 
 
 class FallbackSatelliteProvider:
     """Deterministic climate-calibrated fallback EO provider (explicitly badged)."""
 
     mode = "fallback_demo"
+
+    def __init__(self, reason: str = "gee_unconfigured"):
+        self.reason = reason
 
     def analyze_city(self, city_info: dict, resolve_names: bool = True) -> dict:
         lat_c = float(city_info["lat"])
@@ -264,8 +343,13 @@ class FallbackSatelliteProvider:
 
         hotspots = _generate_hotspots_profile(city_info, rng, rural_lst, urban_lst)
         if resolve_names:
-            for idx, h in enumerate(hotspots[:5]):
-                loc = reverse_geocode(h["lat"], h["lng"])
+            uncached_calls = 0
+            for h in hotspots[:5]:
+                loc, from_cache = reverse_geocode_with_meta(
+                    h["lat"], h["lng"], allow_network=(uncached_calls < 3)
+                )
+                if not from_cache and uncached_calls < 3:
+                    uncached_calls += 1
                 if loc:
                     h["location"] = loc
 
@@ -274,7 +358,6 @@ class FallbackSatelliteProvider:
         avg_ndvi = round(float(rng.uniform(0.14, 0.29)), 3)
         avg_albedo = round(float(rng.uniform(0.14, 0.21)), 3)
 
-        # Mutually exclusive zone breakdown
         zone_stats = {
             "CBD": {"lst": round(urban_lst + 3.2, 2), "ndvi": round(max(0.04, avg_ndvi - 0.14), 3), "albedo": round(avg_albedo - 0.03, 3), "area_pct": 12.5},
             "Industrial": {"lst": round(urban_lst + 2.6, 2), "ndvi": round(max(0.05, avg_ndvi - 0.12), 3), "albedo": round(avg_albedo - 0.02, 3), "area_pct": 15.0},
@@ -300,14 +383,12 @@ class FallbackSatelliteProvider:
         )
         built_up_area_km2 = round(city_info["city_area_km2"] * (land_cover["Built-up"] / 100.0), 2)
 
-        # Realistic 200-point NDVI–LST scatter with physical noise
         ndvis = np.clip(rng.normal(avg_ndvi + 0.08, 0.16, size=200), -0.08, 0.74)
         slope = -11.5 if not oasis else -6.5
         lsts = (urban_lst + 2.2) + slope * (ndvis - avg_ndvi) + rng.normal(0.0, 1.35, size=200)
         scatter_pts = [{"ndvi": round(float(x), 3), "lst": round(float(y), 2)} for x, y in zip(ndvis, lsts)]
         regression = compute_ndvi_lst_regression(scatter_pts)
 
-        # Diurnal MODIS Nighttime SUHI (cities often stay warmer at night even in arid zones)
         night_r = round(rural_lst - 9.8, 2)
         night_uhi = round(float(rng.uniform(2.1, 4.4)), 2)
         night_u = round(night_r + night_uhi, 2)
@@ -318,6 +399,8 @@ class FallbackSatelliteProvider:
 
         lst_min = round(rural_lst - 5.5, 1)
         lst_max = round(max(peak_lst + 1.0, lst_min + 14.0), 1)
+        night_min = round(lst_min - 11.0, 1)
+        night_max = round(lst_max - 11.0, 1)
         decade_delta_c = round(float(rng.uniform(0.75, 1.55)), 2)
         baseline_lst = round(urban_lst - decade_delta_c, 2)
 
@@ -333,7 +416,11 @@ class FallbackSatelliteProvider:
             "after_tile_url": f"{base_tile}/after/{{z}}/{{x}}/{{y}}.png",
         }
 
-        now_year = datetime.now(timezone.utc).year
+        today_date = datetime.now(timezone.utc).date()
+        now_year = today_date.year
+        today_iso = today_date.isoformat()
+        warning_text = _WARNING_MESSAGES.get(self.reason, _WARNING_MESSAGES["gee_unconfigured"])
+
         return {
             "city": city_info["city"],
             "city_slug": slug,
@@ -364,6 +451,8 @@ class FallbackSatelliteProvider:
                 "ndvi_max": 0.8,
                 "albedo_min": 0.05,
                 "albedo_max": 0.45,
+                "night_min": night_min,
+                "night_max": night_max,
                 "before_period": "2015–2017",
                 "after_period": f"{now_year - 2}–{now_year}",
                 "baseline_lst": baseline_lst,
@@ -389,8 +478,8 @@ class FallbackSatelliteProvider:
             },
             "provenance": {
                 "data_mode": "fallback_demo",
-                "provider_label": "Scientific Fallback Model (GEE Unconfigured)",
-                "warning": _WARNING_TEXT,
+                "provider_label": "Scientific Fallback Model",
+                "warning": warning_text,
                 "sensors": [
                     "Landsat 8+9 C2 L2 Physics Model",
                     "ESA WorldCover Structural Priors",
@@ -401,24 +490,24 @@ class FallbackSatelliteProvider:
                 "landsat8_count": 14,
                 "landsat9_count": 10,
                 "date_start": f"{now_year - 2}-01-01",
-                "date_end": f"{now_year}-12-31",
+                "date_end": today_iso,
                 "lst_uncertainty_c": 1.35,
                 "elevation_band_m": 150.0,
                 "rural_reference_method": "Elevation-matched (±150m) non-urban 10km buffer (Demo Model)",
                 "city_area_km2": city_info["city_area_km2"],
                 "built_up_area_km2": built_up_area_km2,
+                "max_cloud_cover": 35,
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             },
         }
 
     def get_historical_trend(self, city_info: dict, years: list[int] | None = None) -> dict:
-        if years is None:
-            now_y = datetime.now(timezone.utc).year
-            years = list(range(2015, min(now_y, 2025) + 1))
-
         lat_c, lng_c = float(city_info["lat"]), float(city_info["lng"])
+        if years is None:
+            years = default_trend_years(lat_c, lng_c)
+
+        rural_lst, day_uhi, _ = _city_baseline(lat_c, lng_c)
         rng = np.random.default_rng(_city_seed(lat_c, lng_c) + 7)
-        rural_lst, day_uhi, _ = _climate_baseline_lst(lat_c, lng_c, rng)
         _, _, season_label = get_peak_summer_window(lat_c, lng_c, years[-1])
 
         base_urb = rural_lst + day_uhi - 1.0
@@ -451,9 +540,10 @@ class FallbackSatelliteProvider:
 
     def get_seasonal_data(self, city_info: dict, year: int = 2024) -> dict:
         lat_c, lng_c = float(city_info["lat"]), float(city_info["lng"])
+        rural_lst, day_uhi, _ = _city_baseline(lat_c, lng_c)
         rng = np.random.default_rng(_city_seed(lat_c, lng_c) + year)
-        rural_lst, day_uhi, _ = _climate_baseline_lst(lat_c, lng_c, rng)
         regime, windows = get_climate_seasons(lat_c, lng_c, year)
+        today_iso = datetime.now(timezone.utc).date().isoformat()
 
         offsets = {
             "Summer": (2.5, 0.17, 1.1),
@@ -464,6 +554,21 @@ class FallbackSatelliteProvider:
         }
         seasons = []
         for w in windows:
+            if w["start"] > today_iso:
+                seasons.append(
+                    {
+                        "season": w["season"],
+                        "lst": None,
+                        "rural_lst": None,
+                        "uhi_intensity": None,
+                        "ndvi": None,
+                        "scene_count": 0,
+                        "start": w["start"],
+                        "end": w["end"],
+                    }
+                )
+                continue
+
             off, ndvi_v, uhi_scale = offsets.get(w["season"], (0.0, 0.22, 0.9))
             r_lst = round(rural_lst + off + float(rng.uniform(-0.6, 0.6)), 2)
             u_lst = round(r_lst + day_uhi * uhi_scale, 2)
@@ -493,9 +598,9 @@ class FallbackSatelliteProvider:
         city_info: dict,
         lat: float,
         lng: float,
-        analysis_meta: Optional[dict] = None,
+        context: Optional[dict] = None,
     ) -> dict:
-        if analysis_meta is None:
+        if context is None:
             base = self.analyze_city(city_info, resolve_names=False)
             meta = {
                 "lat": base["lat"],
@@ -507,7 +612,7 @@ class FallbackSatelliteProvider:
                 "decade_delta_c": base["tile_vis"]["decade_delta_c"],
             }
         else:
-            meta = analysis_meta
+            meta = context
 
         vals = _evaluate_field_at_point(meta, lat, lng, period="after")
         rural_lst = float(meta["rural_lst"])
@@ -544,7 +649,7 @@ class FallbackSatelliteProvider:
             "emissivity": 0.982,
             "land_cover_class": lc_class,
             "zone": zone,
-            "elevation_m": 24.0,
+            "elevation_m": None,
             "building_height_m": round(max(2.5, 22.0 * vals["urban_dome"]), 1),
             "pop_density_km2": pop_d,
             "data_mode": "fallback_demo",

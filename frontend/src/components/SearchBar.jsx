@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { geocodeCities } from '../api/uhiService'
+import { addSearchHistory } from '../utils/storage'
 
 const FALLBACK_CITIES = [
   { name: 'Chennai', display_name: 'Chennai, Tamil Nadu, India' },
@@ -22,23 +23,38 @@ export default function SearchBar({ large = false }) {
   const navigate = useNavigate()
   const inputRef = useRef(null)
   const debounceRef = useRef(null)
+  const blurTimerRef = useRef(null)
+  const skipFetchRef = useRef(false)
+  const listboxId = 'city-autocomplete-listbox'
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
+      clearTimeout(debounceRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     clearTimeout(debounceRef.current)
+    if (skipFetchRef.current) {
+      skipFetchRef.current = false
+      return
+    }
     const trimmed = query.trim()
     if (trimmed.length < 2) return
 
-    let cancelled = false
+    const controller = new AbortController()
     debounceRef.current = setTimeout(async () => {
-      const res = await geocodeCities(trimmed, 6)
-      if (cancelled) return
+      const res = await geocodeCities(trimmed, 6, { signal: controller.signal })
+      if (controller.signal.aborted || res.aborted) return
       if (!res.error && Array.isArray(res.results) && res.results.length > 0) {
         setSuggestions(res.results)
         setShowDrop(true)
         setActiveIdx(-1)
       } else {
         const local = FALLBACK_CITIES.filter(c =>
-          c.name.toLowerCase().includes(trimmed.toLowerCase())
+          c.name.toLowerCase().includes(trimmed.toLowerCase()) ||
+          c.display_name.toLowerCase().includes(trimmed.toLowerCase())
         )
         setSuggestions(local)
         setShowDrop(local.length > 0)
@@ -46,7 +62,7 @@ export default function SearchBar({ large = false }) {
     }, 280)
 
     return () => {
-      cancelled = true
+      controller.abort()
       clearTimeout(debounceRef.current)
     }
   }, [query])
@@ -65,12 +81,9 @@ export default function SearchBar({ large = false }) {
     if (!clean) return
     setLoading(true)
     setShowDrop(false)
-
-    const history = JSON.parse(localStorage.getItem('uhiHistory') || '[]')
-    const updated = [clean, ...history.filter(c => c !== clean)].slice(0, 5)
-    localStorage.setItem('uhiHistory', JSON.stringify(updated))
-
+    addSearchHistory(clean)
     navigate(`/results?city=${encodeURIComponent(clean)}`)
+    setLoading(false)
   }
 
   const handleKey = (e) => {
@@ -85,7 +98,8 @@ export default function SearchBar({ large = false }) {
       setShowDrop(false)
     } else if (e.key === 'Enter') {
       if (showDrop && activeIdx >= 0 && suggestions[activeIdx]) {
-        const chosen = suggestions[activeIdx].name || suggestions[activeIdx].display_name
+        const chosen = suggestions[activeIdx].display_name || suggestions[activeIdx].name
+        skipFetchRef.current = true
         setQuery(chosen)
         submitCity(chosen)
       } else {
@@ -95,10 +109,12 @@ export default function SearchBar({ large = false }) {
   }
 
   const selectCity = (item) => {
-    const label = item.name || item.display_name
+    const label = item.display_name || item.name
+    skipFetchRef.current = true
     setQuery(label)
     setShowDrop(false)
-    setTimeout(() => inputRef.current?.focus(), 0)
+    setActiveIdx(-1)
+    submitCity(label)
   }
 
   return (
@@ -107,12 +123,20 @@ export default function SearchBar({ large = false }) {
         <div style={{ position: 'relative', flex: 1 }}>
           <input
             ref={inputRef}
+            role="combobox"
             aria-label="City name"
+            aria-expanded={showDrop}
+            aria-autocomplete="list"
+            aria-controls={listboxId}
+            aria-activedescendant={showDrop && activeIdx >= 0 ? `city-option-${activeIdx}` : undefined}
             value={query}
             onChange={e => handleInputChange(e.target.value)}
             onKeyDown={handleKey}
             onFocus={() => suggestions.length > 0 && setShowDrop(true)}
-            onBlur={() => setTimeout(() => setShowDrop(false), 180)}
+            onBlur={() => {
+              if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
+              blurTimerRef.current = setTimeout(() => setShowDrop(false), 180)
+            }}
             placeholder="Search any city worldwide... e.g. Mumbai, Phoenix, Tokyo"
             style={{
               width: '100%',
@@ -129,17 +153,24 @@ export default function SearchBar({ large = false }) {
           />
 
           {showDrop && (
-            <div style={{
-              position: 'absolute', top: '100%', left: 0, right: 0,
-              background: 'var(--panel)',
-              border: '1px solid var(--border)',
-              borderTop: 'none', borderRadius: '0 0 6px 6px',
-              zIndex: 100, maxHeight: 240, overflowY: 'auto',
-              boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
-            }}>
+            <div
+              id={listboxId}
+              role="listbox"
+              style={{
+                position: 'absolute', top: '100%', left: 0, right: 0,
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderTop: 'none', borderRadius: '0 0 6px 6px',
+                zIndex: 100, maxHeight: 240, overflowY: 'auto',
+                boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
+              }}
+            >
               {suggestions.map((item, idx) => (
                 <div
-                  key={`${item.name}-${idx}`}
+                  key={`${item.display_name || item.name}-${idx}`}
+                  id={`city-option-${idx}`}
+                  role="option"
+                  aria-selected={idx === activeIdx}
                   onMouseDown={() => selectCity(item)}
                   style={{
                     padding: '10px 14px',

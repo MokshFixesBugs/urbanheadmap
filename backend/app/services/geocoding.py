@@ -1,11 +1,13 @@
 """Rate-limited, SQLite-cached Nominatim geocoding with geodesic bbox clamping."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import threading
 import time
 from typing import Optional
+import unicodedata
 
 from geopy.exc import GeocoderServiceError, GeocoderTimedOut
 from geopy.geocoders import Nominatim
@@ -17,6 +19,11 @@ _USER_AGENT = "UrbanHeatGuard/2.0 (https://github.com/mokshfixesbugs/urbanheadma
 _MIN_INTERVAL_S = 1.05
 _rate_lock = threading.Lock()
 _last_request_ts = 0.0
+
+
+class GeocodingUnavailableError(RuntimeError):
+    """Raised when Nominatim is unreachable/timed out and no curated fallback exists."""
+
 
 _CURATED_CITIES = [
     {"name": "Chennai", "display_name": "Chennai, Tamil Nadu, India", "lat": 13.0827, "lng": 80.2707, "country": "India", "type": "city"},
@@ -54,9 +61,18 @@ def _wait_rate_limit() -> None:
 
 
 def slugify_city(city: str) -> str:
-    """Create a stable URL/cache-safe slug for a city name."""
-    s = re.sub(r"[^a-z0-9]+", "-", city.strip().lower()).strip("-")
-    return s or "city"
+    """Create a collision-free URL/cache-safe slug (<=64 chars) for any city name."""
+    clean = city.strip().lower()
+    if not clean:
+        return "city"
+    ascii_str = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
+    raw_slug = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+    if not raw_slug:
+        return f"city-{digest}"
+    if len(raw_slug) > 48:
+        return f"{raw_slug[:48].rstrip('-')}-{digest}"
+    return raw_slug
 
 
 def compute_geodesic_bbox(
@@ -81,8 +97,8 @@ def compute_geodesic_bbox(
 
     s = round(max(-85.0, lat_center - half_dlat), 5)
     n = round(min(85.0, lat_center + half_dlat), 5)
-    w = round(lng_center - half_dlng, 5)
-    e = round(lng_center + half_dlng, 5)
+    w = round(max(-180.0, lng_center - half_dlng), 5)
+    e = round(min(180.0, lng_center + half_dlng), 5)
 
     height_km = (n - s) * 111.32
     width_km = (e - w) * 111.32 * cos_lat
@@ -94,8 +110,31 @@ def _geolocator() -> Nominatim:
     return Nominatim(user_agent=_USER_AGENT)
 
 
+def _match_curated_city(clean: str) -> Optional[dict]:
+    """Match a city query against curated major cities as a resilient fallback."""
+    low = clean.lower()
+    for item in _CURATED_CITIES:
+        name_low = item["name"].lower()
+        disp_low = item["display_name"].lower()
+        if low == name_low or low == disp_low or low.startswith(f"{name_low},"):
+            lat, lng = item["lat"], item["lng"]
+            bbox, area_km2 = compute_geodesic_bbox(
+                lat, lng, lat - 0.18, lng - 0.18, lat + 0.18, lng + 0.18
+            )
+            return {
+                "city": item["display_name"],
+                "display_name": item["display_name"],
+                "lat": lat,
+                "lng": lng,
+                "bbox": bbox,
+                "city_area_km2": area_km2,
+                "country_code": None,
+            }
+    return None
+
+
 def get_city_bbox(city_name: str) -> Optional[dict]:
-    """Resolve city name to normalized CityInfo dict, using SQLite cache first."""
+    """Resolve city name to normalized CityInfo dict, using SQLite cache and curated fallback."""
     clean = city_name.strip()
     if not clean:
         return None
@@ -111,30 +150,20 @@ def get_city_bbox(city_name: str) -> Optional[dict]:
     try:
         _wait_rate_limit()
         location = geolocator.geocode(clean, exactly_one=True, timeout=10, addressdetails=True)
-    except GeocoderTimedOut as exc:
-        raise RuntimeError("Geocoder timed out. Please retry in a moment.") from exc
-    except GeocoderServiceError as exc:
-        raise RuntimeError(f"Geocoder service error: {exc}") from exc
+    except (GeocoderTimedOut, GeocoderServiceError, Exception) as exc:
+        curated = _match_curated_city(clean)
+        if curated is not None:
+            cache.set("geocode", key, curated, settings.geocode_ttl_s)
+            return curated
+        raise GeocodingUnavailableError(
+            "Geocoding service temporarily unavailable. Please retry shortly."
+        ) from exc
 
     if not location:
-        # Try curated fallback for common major cities if Nominatim misses/transient empty
-        for item in _CURATED_CITIES:
-            if item["name"].lower() == clean.lower():
-                lat, lng = item["lat"], item["lng"]
-                bbox, area_km2 = compute_geodesic_bbox(
-                    lat, lng, lat - 0.18, lng - 0.18, lat + 0.18, lng + 0.18
-                )
-                result = {
-                    "city": item["display_name"],
-                    "display_name": item["display_name"],
-                    "lat": lat,
-                    "lng": lng,
-                    "bbox": bbox,
-                    "city_area_km2": area_km2,
-                    "country_code": None,
-                }
-                cache.set("geocode", key, result, settings.geocode_ttl_s)
-                return result
+        curated = _match_curated_city(clean)
+        if curated is not None:
+            cache.set("geocode", key, curated, settings.geocode_ttl_s)
+            return curated
         return None
 
     raw = getattr(location, "raw", {}) or {}
@@ -142,7 +171,14 @@ def get_city_bbox(city_name: str) -> Optional[dict]:
         bb = raw["boundingbox"]
         south, north, west, east = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
         lat_c = (south + north) / 2.0
-        lng_c = (west + east) / 2.0
+        if west > east:
+            # Antimeridian-crossing bbox
+            lng_c = float(location.longitude)
+            half_span = ((360.0 - west) + east) / 2.0
+            west = lng_c - half_span
+            east = lng_c + half_span
+        else:
+            lng_c = (west + east) / 2.0
     else:
         lat_c = float(location.latitude)
         lng_c = float(location.longitude)
@@ -232,10 +268,14 @@ def search_cities(query: str, limit: int = 6) -> list[dict]:
     return results
 
 
-def reverse_geocode(lat: Optional[float], lng: Optional[float]) -> Optional[str]:
-    """Convert (lat, lng) into a cached short local place name."""
+def reverse_geocode_with_meta(
+    lat: Optional[float],
+    lng: Optional[float],
+    allow_network: bool = True,
+) -> tuple[Optional[str], bool]:
+    """Convert (lat, lng) into a cached short place name and indicate whether it came from cache."""
     if lat is None or lng is None:
-        return None
+        return None, False
 
     lat_r = round(float(lat), 3)
     lng_r = round(float(lng), 3)
@@ -244,7 +284,10 @@ def reverse_geocode(lat: Optional[float], lng: Optional[float]) -> Optional[str]
     key = make_key("revgeo", lat_r, lng_r)
     cached = cache.get("revgeo", key)
     if cached is not None:
-        return cached or None
+        return (cached or None), True
+
+    if not allow_network:
+        return None, False
 
     try:
         _wait_rate_limit()
@@ -257,7 +300,7 @@ def reverse_geocode(lat: Optional[float], lng: Optional[float]) -> Optional[str]
         )
         if not location:
             cache.set("revgeo", key, "", settings.geocode_ttl_s)
-            return None
+            return None, False
 
         raw = getattr(location, "raw", {}) or {}
         addr = raw.get("address", {}) if isinstance(raw, dict) else {}
@@ -276,13 +319,19 @@ def reverse_geocode(lat: Optional[float], lng: Optional[float]) -> Optional[str]
             if addr.get(field):
                 val = str(addr[field])
                 cache.set("revgeo", key, val, settings.geocode_ttl_s)
-                return val
+                return val, False
 
         if location.address:
             val = location.address.split(",")[0].strip()
             cache.set("revgeo", key, val, settings.geocode_ttl_s)
-            return val
+            return val, False
     except (GeocoderTimedOut, GeocoderServiceError, Exception):
-        return None
+        return None, False
 
-    return None
+    return None, False
+
+
+def reverse_geocode(lat: Optional[float], lng: Optional[float]) -> Optional[str]:
+    """Convert (lat, lng) into a cached short local place name."""
+    name, _ = reverse_geocode_with_meta(lat, lng, allow_network=True)
+    return name

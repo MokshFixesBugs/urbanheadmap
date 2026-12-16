@@ -1,6 +1,8 @@
-"""Pure NumPy/SciPy scientific analytics: regression, NMS, severity tiers, climate seasons."""
+"""Pure NumPy/SciPy scientific analytics: Landsat C2 L2 math, regression, NMS, severity tiers, climate seasons."""
 from __future__ import annotations
 
+import calendar
+from datetime import date, datetime, timedelta, timezone
 import math
 from typing import Optional
 
@@ -24,6 +26,51 @@ SEVERITY_PALETTE = [
 ]
 
 LST_PALETTE = ["#0ea5e9", "#22d3ee", "#fde047", "#fb923c", "#ef4444"]
+
+# Liang (2001) shortwave broadband albedo mapping for Landsat 8/9 OLI bands
+# TM/ETM+ Bands 1,3,4,5,7 -> OLI Bands SR_B2 (Blue), SR_B4 (Red), SR_B5 (NIR), SR_B6 (SWIR1), SR_B7 (SWIR2)
+LIANG_OLI_BANDS: tuple[tuple[str, float], ...] = (
+    ("SR_B2", 0.356),
+    ("SR_B4", 0.130),
+    ("SR_B5", 0.373),
+    ("SR_B6", 0.085),
+    ("SR_B7", 0.072),
+)
+LIANG_OLI_OFFSET = -0.0018
+
+
+def scale_landsat_st_b10_c(dn: float) -> float:
+    """Convert USGS Landsat Collection 2 Level-2 ST_B10 DN to degrees Celsius."""
+    return float(dn) * 0.00341802 + 149.0 - 273.15
+
+
+def scale_landsat_sr(dn: float) -> float:
+    """Convert USGS Landsat Collection 2 Level-2 optical SR_B* DN to clamped [0, 1] reflectance."""
+    return max(0.0, min(1.0, float(dn) * 0.0000275 - 0.2))
+
+
+def compute_liang_albedo_oli(
+    blue: float,
+    red: float,
+    nir: float,
+    swir1: float,
+    swir2: float,
+) -> float:
+    """Compute Liang (2001) shortwave broadband albedo from scaled Landsat 8/9 OLI reflectances."""
+    val = (
+        0.356 * float(blue)
+        + 0.130 * float(red)
+        + 0.373 * float(nir)
+        + 0.085 * float(swir1)
+        + 0.072 * float(swir2)
+        + LIANG_OLI_OFFSET
+    )
+    return max(0.0, min(1.0, val))
+
+
+def next_day_iso(date_str: str) -> str:
+    """Return ISO date + 1 day for GEE's exclusive filterDate(start, end) upper bound."""
+    return (date.fromisoformat(date_str) + timedelta(days=1)).isoformat()
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -77,6 +124,7 @@ def compute_ndvi_lst_regression(points: list[dict]) -> dict:
         return {
             "pearson_r": 0.0,
             "r_squared": 0.0,
+            "slope": 0.0,
             "slope_per_0_1_ndvi": 0.0,
             "intercept": 0.0,
             "p_value": 1.0,
@@ -90,6 +138,7 @@ def compute_ndvi_lst_regression(points: list[dict]) -> dict:
         return {
             "pearson_r": 0.0,
             "r_squared": 0.0,
+            "slope": 0.0,
             "slope_per_0_1_ndvi": 0.0,
             "intercept": round(float(np.mean(ys)), 2),
             "p_value": 1.0,
@@ -100,7 +149,8 @@ def compute_ndvi_lst_regression(points: list[dict]) -> dict:
     res = stats.linregress(xs, ys)
     r = float(res.rvalue)
     r2 = r ** 2
-    slope_01 = float(res.slope) * 0.1
+    slope_raw = float(res.slope)
+    slope_01 = slope_raw * 0.1
     p_val = float(res.pvalue)
 
     if r <= -0.55 and p_val < 0.05:
@@ -127,6 +177,7 @@ def compute_ndvi_lst_regression(points: list[dict]) -> dict:
     return {
         "pearson_r": round(r, 3),
         "r_squared": round(r2, 3),
+        "slope": round(slope_raw, 4),
         "slope_per_0_1_ndvi": round(slope_01, 2),
         "intercept": round(float(res.intercept), 2),
         "p_value": round(p_val, 6),
@@ -146,7 +197,13 @@ def compute_linear_warming_trend(trend_points: list[dict]) -> tuple[Optional[flo
         return None, None
     years = np.array([v[0] for v in valid], dtype=float)
     temps = np.array([v[1] for v in valid], dtype=float)
+    if float(np.std(years)) < 1e-6:
+        return None, None
+    if float(np.std(temps)) < 1e-6:
+        return 0.0, 1.0
     res = stats.linregress(years, temps)
+    if math.isnan(res.slope) or math.isinf(res.slope) or math.isnan(res.pvalue) or math.isinf(res.pvalue):
+        return None, None
     return round(float(res.slope) * 10.0, 2), round(float(res.pvalue), 4)
 
 
@@ -165,20 +222,23 @@ def deduplicate_hotspots_nms(
 
     ordered = sorted(candidates, key=lambda x: float(x["lst"]), reverse=True)
     selected: list[dict] = []
+    selected_ids: set[int] = set()
 
     for c in ordered:
         if all(haversine_km(c["lat"], c["lng"], s["lat"], s["lng"]) >= min_sep_km for s in selected):
             selected.append(c)
+            selected_ids.add(id(c))
             if len(selected) >= top_k:
                 break
 
     if len(selected) < min(5, len(ordered)):
         relaxed = min_sep_km * 0.45
         for c in ordered:
-            if c in selected:
+            if id(c) in selected_ids:
                 continue
             if all(haversine_km(c["lat"], c["lng"], s["lat"], s["lng"]) >= relaxed for s in selected):
                 selected.append(c)
+                selected_ids.add(id(c))
                 if len(selected) >= top_k:
                     break
 
@@ -202,35 +262,38 @@ def normalize_land_cover(raw_areas: dict[str, float]) -> dict[str, float]:
 
 
 def get_climate_seasons(lat: float, lng: float, year: int) -> tuple[str, list[dict]]:
-    """Return hemisphere & climate-zone aware seasonal date windows."""
+    """Return hemisphere & climate-zone aware seasonal date windows (leap-year safe)."""
     # South / Southeast Asian Monsoon belt
     if 5.0 <= lat <= 32.0 and 65.0 <= lng <= 105.0:
+        feb_end = calendar.monthrange(year + 1, 2)[1]
         return (
             "Tropical Monsoon",
             [
                 {"season": "Summer", "start": f"{year}-03-01", "end": f"{year}-05-31"},
                 {"season": "Monsoon", "start": f"{year}-06-01", "end": f"{year}-09-30"},
                 {"season": "Autumn", "start": f"{year}-10-01", "end": f"{year}-11-30"},
-                {"season": "Winter", "start": f"{year}-12-01", "end": f"{year + 1}-02-28"},
+                {"season": "Winter", "start": f"{year}-12-01", "end": f"{year + 1}-02-{feb_end:02d}"},
             ],
         )
     if lat < 0.0:
+        feb_end = calendar.monthrange(year, 2)[1]
         return (
             "Southern Hemisphere",
             [
-                {"season": "Summer", "start": f"{year - 1}-12-01", "end": f"{year}-02-28"},
+                {"season": "Summer", "start": f"{year - 1}-12-01", "end": f"{year}-02-{feb_end:02d}"},
                 {"season": "Autumn", "start": f"{year}-03-01", "end": f"{year}-05-31"},
                 {"season": "Winter", "start": f"{year}-06-01", "end": f"{year}-08-31"},
                 {"season": "Spring", "start": f"{year}-09-01", "end": f"{year}-11-30"},
             ],
         )
+    feb_end = calendar.monthrange(year + 1, 2)[1]
     return (
         "Northern Hemisphere",
         [
             {"season": "Spring", "start": f"{year}-03-01", "end": f"{year}-05-31"},
             {"season": "Summer", "start": f"{year}-06-01", "end": f"{year}-08-31"},
             {"season": "Autumn", "start": f"{year}-09-01", "end": f"{year}-11-30"},
-            {"season": "Winter", "start": f"{year}-12-01", "end": f"{year + 1}-02-28"},
+            {"season": "Winter", "start": f"{year}-12-01", "end": f"{year + 1}-02-{feb_end:02d}"},
         ],
     )
 
@@ -240,8 +303,19 @@ def get_peak_summer_window(lat: float, lng: float, year: int) -> tuple[str, str,
     if 5.0 <= lat <= 32.0 and 65.0 <= lng <= 105.0:
         return f"{year}-03-01", f"{year}-05-31", "Mar–May (Pre-Monsoon Peak)"
     if lat < 0.0:
-        return f"{year - 1}-12-01", f"{year}-02-28", "Dec–Feb (Austral Summer)"
+        feb_end = calendar.monthrange(year, 2)[1]
+        return f"{year - 1}-12-01", f"{year}-02-{feb_end:02d}", "Dec–Feb (Austral Summer)"
     return f"{year}-06-01", f"{year}-08-31", "Jun–Aug (Boreal Summer)"
+
+
+def default_trend_years(lat: float, lng: float, now_dt: Optional[datetime] = None) -> list[int]:
+    """Return dynamic 2015..end_year trend years based on current UTC date and peak season."""
+    now = now_dt or datetime.now(timezone.utc)
+    now_year = now.year
+    today_iso = now.date().isoformat()
+    season_start, _, _ = get_peak_summer_window(lat, lng, now_year)
+    end_year = max(2015, now_year if today_iso >= season_start else now_year - 1)
+    return list(range(2015, end_year + 1))
 
 
 _ZONE_DRIVERS = {

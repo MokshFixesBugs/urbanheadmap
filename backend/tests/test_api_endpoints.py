@@ -1,5 +1,8 @@
-"""Integration tests for all FastAPI endpoints, schemas, PNG tiles, and exports."""
+"""Integration tests for all FastAPI endpoints, schemas, PNG tiles, SSE, rate limits, and exports."""
+import json
 from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
 
 
 MOCK_CITY = {
@@ -46,6 +49,7 @@ def test_health_endpoint(client):
     assert body["status"] == "ok"
     assert body["data_mode"] == "fallback_demo"
     assert "cache" in body
+    assert "db_path" not in body["cache"]
 
 
 def test_analyze_trend_seasonal_simulate_inspect_export_and_tiles(client):
@@ -53,6 +57,7 @@ def test_analyze_trend_seasonal_simulate_inspect_export_and_tiles(client):
         patch("app.routers.analysis.get_city_bbox", side_effect=lambda c: MOCK_CITY if "mumbai" in c.lower() else (MOCK_CITY_2 if "bengaluru" in c.lower() else None)),
         patch("app.routers.analysis.fetch_weather", new=AsyncMock(return_value=dict(MOCK_WX))),
         patch("app.services.satellite.fallback_provider.reverse_geocode", return_value="Bandra Kurla Complex"),
+        patch("app.services.satellite.fallback_provider.reverse_geocode_with_meta", return_value=("Bandra Kurla Complex", False)),
     ):
         # 1. Analyze
         r = client.get("/api/analyze", params={"city": "Mumbai"})
@@ -113,7 +118,104 @@ def test_analyze_trend_seasonal_simulate_inspect_export_and_tiles(client):
         assert csv_res.status_code == 200
         assert "SUMMARY" in csv_res.text and "HOTSPOT" in csv_res.text
 
-        # 8. Unknown city 404 & invalid params 422
+        # 8. Unknown city 404 & invalid params 422 & tile bounds
         assert client.get("/api/analyze", params={"city": "NonexistentCityXYZ"}).status_code == 404
         assert client.get("/api/simulate", params={"city": "Mumbai", "greenPct": 999}).status_code == 422
         assert client.get("/api/analyze").status_code == 422
+        assert client.get("/api/seasonal", params={"city": "Mumbai", "year": 2099}).status_code == 422
+        assert client.get("/api/tiles/fallback/mumbai/lst/25/0/0.png").status_code == 400
+        assert client.get("/api/tiles/fallback/mumbai/lst/2/99/0.png").status_code == 400
+        assert client.get("/api/tiles/fallback/BAD_KEY!/lst/2/0/0.png").status_code == 400
+        assert client.get("/api/tiles/fallback/mumbai/unknown_layer/2/0/0.png").status_code == 404
+
+
+def test_sse_stream_and_geocoding_503(client):
+    from app.services.geocoding import GeocodingUnavailableError
+
+    with (
+        patch("app.routers.analysis.get_city_bbox", return_value=MOCK_CITY),
+        patch("app.routers.analysis.fetch_weather", new=AsyncMock(return_value=dict(MOCK_WX))),
+        patch("app.services.satellite.fallback_provider.reverse_geocode", return_value="Core"),
+        patch("app.services.satellite.fallback_provider.reverse_geocode_with_meta", return_value=("Core", False)),
+    ):
+        res = client.get("/api/analyze/stream", params={"city": "Mumbai"})
+        assert res.status_code == 200
+        events = [
+            json.loads(line[5:].strip())
+            for line in res.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert events
+        assert any(e.get("stage") == "complete" and e.get("percent") == 100 for e in events)
+        assert events[-1]["city"] == MOCK_CITY["display_name"]
+
+    with patch("app.routers.analysis.get_city_bbox", side_effect=GeocodingUnavailableError("timeout")):
+        r503 = client.get("/api/analyze", params={"city": "Anywhere"})
+        assert r503.status_code == 503
+        sse_err = client.get("/api/analyze/stream", params={"city": "Anywhere"})
+        assert sse_err.status_code == 200
+        err_events = [
+            json.loads(line[5:].strip())
+            for line in sse_err.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert err_events[-1]["error"] == "timeout"
+        assert err_events[-1]["code"] == 503
+
+
+def test_csv_export_neutralizes_formula_injection(client):
+    from app.routers.export import _csv_safe
+
+    assert _csv_safe("=CMD()") == "'=CMD()"
+    assert _csv_safe("+SUM(1,1)") == "'+SUM(1,1)"
+    assert _csv_safe("-2+3") == "'-2+3"
+    assert _csv_safe("@IMPORT()") == "'@IMPORT()"
+
+    formula_city = dict(MOCK_CITY, city="=CMD()", display_name="=CMD()")
+    with (
+        patch("app.routers.analysis.get_city_bbox", return_value=formula_city),
+        patch("app.routers.analysis.fetch_weather", new=AsyncMock(return_value=dict(MOCK_WX))),
+        patch("app.services.satellite.fallback_provider.reverse_geocode", return_value="BKC"),
+        patch("app.services.satellite.fallback_provider.reverse_geocode_with_meta", return_value=("BKC", False)),
+    ):
+        csv_res = client.get("/api/export/csv", params={"city": "=CMD()"})
+    assert csv_res.status_code == 200
+    assert "'=CMD()" in csv_res.text
+
+
+def test_rate_limit_429_preserves_cors_and_health_is_exempt(monkeypatch, tmp_path):
+    from app.config import get_settings
+    from app.limiter import limiter
+    from app.main import create_app
+
+    monkeypatch.setenv("DATA_MODE", "fallback")
+    monkeypatch.setenv("CACHE_DB_PATH", str(tmp_path / "rl.db"))
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
+    get_settings.cache_clear()
+    limiter._storage.reset()
+
+    rl_app = create_app()
+    with TestClient(rl_app) as rl_client:
+        with patch("app.routers.analysis.get_city_bbox", return_value=None):
+            statuses = []
+            last_resp = None
+            for i in range(25):
+                resp = rl_client.get(
+                    "/api/compare",
+                    params={"city1": f"MissingCity{i}", "city2": "OtherCity"},
+                    headers={"Origin": "http://localhost:5173"},
+                )
+                statuses.append(resp.status_code)
+                last_resp = resp
+                if resp.status_code == 429:
+                    break
+            assert 429 in statuses
+            assert last_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+        # /api/health is exempt from rate limits
+        for _ in range(30):
+            assert rl_client.get("/api/health").status_code == 200
+
+    limiter._storage.reset()
+    get_settings.cache_clear()

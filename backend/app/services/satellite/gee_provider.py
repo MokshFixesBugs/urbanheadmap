@@ -1,6 +1,7 @@
 """Production Google Earth Engine provider (Landsat 8+9 C2 L2, WorldCover, MODIS, GHSL, DEM)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import logging
 import threading
@@ -9,6 +10,8 @@ from typing import Optional
 import ee
 
 from app.services.analytics import (
+    LIANG_OLI_BANDS,
+    LIANG_OLI_OFFSET,
     LST_PALETTE,
     SEVERITY_LABELS,
     SEVERITY_PALETTE,
@@ -17,9 +20,11 @@ from app.services.analytics import (
     compute_linear_warming_trend,
     compute_ndvi_lst_regression,
     deduplicate_hotspots_nms,
+    default_trend_years,
     explain_hotspot,
     get_climate_seasons,
     get_peak_summer_window,
+    next_day_iso,
     normalize_land_cover,
 )
 from app.services.geocoding import reverse_geocode, slugify_city
@@ -77,7 +82,7 @@ def _bbox_to_geometry(bbox: list[float]) -> ee.Geometry:
 
 
 def _preprocess_landsat_c2_l2(image: ee.Image) -> ee.Image:
-    """Apply USGS Collection 2 Level-2 QA masks, ST_B10/ST_QA/ST_EMIS, and optical scaling."""
+    """Apply USGS Collection 2 Level-2 QA masks, ST_B10/ST_QA/ST_EMIS, and Liang (2001) OLI albedo."""
     qa = image.select("QA_PIXEL")
     radsat = image.select("QA_RADSAT")
 
@@ -113,17 +118,11 @@ def _preprocess_landsat_c2_l2(image: ee.Image) -> ee.Image:
     ndbi = sr.normalizedDifference(["SR_B6", "SR_B5"]).rename("NDBI")
     mndwi = sr.normalizedDifference(["SR_B3", "SR_B6"]).rename("MNDWI")
 
-    # Liang (2001) shortwave broadband albedo for OLI optical bands
-    albedo = (
-        sr.select("SR_B2").multiply(0.356)
-        .add(sr.select("SR_B3").multiply(0.130))
-        .add(sr.select("SR_B4").multiply(0.373))
-        .add(sr.select("SR_B5").multiply(0.085))
-        .add(sr.select("SR_B7").multiply(0.072))
-        .subtract(0.0018)
-        .clamp(0.0, 1.0)
-        .rename("ALBEDO")
-    )
+    # Liang (2001) shortwave broadband albedo mapped to Landsat 8/9 OLI bands (B2, B4, B5, B6, B7)
+    albedo_acc = ee.Image.constant(LIANG_OLI_OFFSET)
+    for band_name, coeff in LIANG_OLI_BANDS:
+        albedo_acc = albedo_acc.add(sr.select(band_name).multiply(coeff))
+    albedo = albedo_acc.clamp(0.0, 1.0).rename("ALBEDO")
 
     return (
         image.addBands([lst, st_qa, emis, ndvi, ndbi, mndwi, albedo])
@@ -134,24 +133,28 @@ def _preprocess_landsat_c2_l2(image: ee.Image) -> ee.Image:
 
 def _merged_landsat_collection(
     geometry: ee.Geometry,
-    start_date: str,
-    end_date: str,
+    start_date,
+    end_date,
     max_cloud_cover: int = 35,
+    max_scenes_per_sensor: Optional[int] = 30,
 ) -> tuple[ee.ImageCollection, ee.ImageCollection, ee.ImageCollection]:
     l8 = (
         ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
         .filterBounds(geometry)
         .filterDate(start_date, end_date)
         .filter(ee.Filter.lt("CLOUD_COVER", max_cloud_cover))
-        .map(_preprocess_landsat_c2_l2)
     )
     l9 = (
         ee.ImageCollection("LANDSAT/LC09/C02/T1_L2")
         .filterBounds(geometry)
         .filterDate(start_date, end_date)
         .filter(ee.Filter.lt("CLOUD_COVER", max_cloud_cover))
-        .map(_preprocess_landsat_c2_l2)
     )
+    if max_scenes_per_sensor is not None:
+        l8 = l8.sort("system:time_start", False).limit(max_scenes_per_sensor)
+        l9 = l9.sort("system:time_start", False).limit(max_scenes_per_sensor)
+    l8 = l8.map(_preprocess_landsat_c2_l2)
+    l9 = l9.map(_preprocess_landsat_c2_l2)
     return l8.merge(l9), l8, l9
 
 
@@ -203,7 +206,7 @@ def _build_zone_band(
     return zone.rename("ZONE").toInt()
 
 
-def _modis_diurnal_collection(geometry: ee.Geometry, start_date: str, end_date: str) -> ee.Image:
+def _modis_diurnal_collection(geometry: ee.Geometry, start_date, end_date) -> ee.Image:
     """QC-masked MODIS Terra+Aqua Day & Night 8-day LST composite."""
     def _prep_modis(img: ee.Image) -> ee.Image:
         qc_day = img.select("QC_Day").bitwiseAnd(3).eq(0)
@@ -217,6 +220,26 @@ def _modis_diurnal_collection(geometry: ee.Geometry, start_date: str, end_date: 
     return terra.merge(aqua).median()
 
 
+def _build_vuln_image(lst: ee.Image, rural_lst: float, ghsl_pop: ee.Image, ndvi: ee.Image) -> ee.Image:
+    """Build Heat-Equity vulnerability raster aligned with compute_heat_risk_score (0.50 / 0.30 / 0.20)."""
+    anom_img = lst.subtract(rural_lst)
+    return (
+        anom_img.add(1.0).divide(8.0).clamp(0.0, 1.0).multiply(0.50)
+        .add(ghsl_pop.multiply(100.0).add(1.0).log().divide(10.2).clamp(0.0, 1.0).multiply(0.30))
+        .add(ee.Image(0.6).subtract(ndvi).divide(0.7).clamp(0.0, 1.0).multiply(0.20))
+        .multiply(100.0)
+    )
+
+
+def _safe_map_url(key: str, ee_image: ee.Image, vis_params: dict) -> Optional[str]:
+    """Mint one Earth Engine tile URL safely, logging and returning None on failure."""
+    try:
+        return ee_image.getMapId(vis_params)["tile_fetcher"].url_format
+    except Exception as exc:
+        logger.warning("GEE getMapId failed for layer '%s': %s", key, exc)
+        return None
+
+
 class LiveGEEProvider:
     """Google Earth Engine live satellite provider."""
 
@@ -226,6 +249,83 @@ class LiveGEEProvider:
         self.project_id = project_id
         initialize_gee(project_id)
 
+    def mint_tile_urls(
+        self,
+        city_info: dict,
+        lst_min: float,
+        lst_max: float,
+        rural_lst: float,
+        date_start: str,
+        date_end: str,
+        max_cloud_cover: int = 35,
+    ) -> dict[str, Optional[str]]:
+        """Concurrently mint fresh Earth Engine getMapId tile URLs for all thermal & spectral layers."""
+        initialize_gee(self.project_id)
+        geometry = _bbox_to_geometry(city_info["bbox"])
+        rural_ring = geometry.buffer(10_000)
+        end_excl = next_day_iso(date_end)
+
+        img = _merged_landsat_collection(
+            rural_ring, date_start, end_excl, max_cloud_cover=max_cloud_cover
+        )[0].median()
+        lst = img.select("LST")
+        ndvi = img.select("NDVI")
+        albedo = img.select("ALBEDO")
+        modis = _modis_diurnal_collection(rural_ring, date_start, end_excl)
+        ghsl_pop = ee.Image("JRC/GHSL/P2023A/GHS_POP/2020").select("population_count").unmask(0)
+
+        baseline_col, _, _ = _merged_landsat_c2_compat(geometry, "2015-01-01", next_day_iso("2017-12-31"))
+        baseline_img = ee.Image(
+            ee.Algorithms.If(
+                baseline_col.size().gt(0),
+                baseline_col.median().select("LST"),
+                ee.Image.constant(0).rename("LST").updateMask(0),
+            )
+        )
+
+        anom_img = lst.subtract(rural_lst)
+        severity_img = (
+            ee.Image(1)
+            .where(anom_img.gte(1.0), 2)
+            .where(anom_img.gte(2.5), 3)
+            .where(anom_img.gte(4.0), 4)
+            .where(anom_img.gte(5.5), 5)
+            .updateMask(anom_img.gte(0.0))
+        )
+        vuln_img = _build_vuln_image(lst, rural_lst, ghsl_pop, ndvi)
+
+        shared_lst_vis = {"min": lst_min, "max": lst_max, "palette": LST_PALETTE}
+        night_min = round(lst_min - 11.0, 1)
+        night_max = round(lst_max - 11.0, 1)
+
+        specs = {
+            "lst_tile_url": (lst.clip(geometry), shared_lst_vis),
+            "severity_tile_url": (severity_img.clip(geometry), {"min": 1, "max": 5, "palette": SEVERITY_PALETTE}),
+            "ndvi_tile_url": (ndvi.clip(geometry), {"min": -0.2, "max": 0.8, "palette": ["#ef4444", "#fde047", "#4ade80", "#15803d"]}),
+            "albedo_tile_url": (albedo.clip(geometry), {"min": 0.05, "max": 0.45, "palette": ["#1e1b4b", "#4338ca", "#38bdf8", "#f8fafc"]}),
+            "night_lst_tile_url": (
+                modis.select("MODIS_NIGHT").clip(geometry),
+                {"min": night_min, "max": night_max, "palette": ["#0f172a", "#1d4ed8", "#f97316", "#ef4444"]},
+            ),
+            "vulnerability_tile_url": (
+                vuln_img.clip(geometry),
+                {"min": 10, "max": 90, "palette": ["#0284c7", "#facc15", "#f97316", "#b91c1c"]},
+            ),
+            "before_tile_url": (baseline_img.clip(geometry), shared_lst_vis),
+        }
+
+        urls: dict[str, Optional[str]] = {}
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            futures = {
+                key: pool.submit(_safe_map_url, key, ee_img, vis)
+                for key, (ee_img, vis) in specs.items()
+            }
+            for key, fut in futures.items():
+                urls[key] = fut.result()
+
+        urls["after_tile_url"] = urls.get("lst_tile_url")
+        return urls
+
     def analyze_city(self, city_info: dict) -> dict:
         initialize_gee(self.project_id)
         bbox = city_info["bbox"]
@@ -233,23 +333,46 @@ class LiveGEEProvider:
         lng_c = float(city_info["lng"])
         geometry = _bbox_to_geometry(bbox)
         rural_ring = geometry.buffer(10_000)
+        outer_ring = rural_ring.difference(geometry)
 
-        now_year = datetime.now(timezone.utc).year
-        date_end = f"{now_year}-12-31"
+        today_date = datetime.now(timezone.utc).date()
+        now_year = today_date.year
+        date_end = today_date.isoformat()
+        end_excl = next_day_iso(date_end)
         date_start = f"{now_year - 2}-01-01"
+        used_cloud_cover = 35
 
-        merged, l8_col, l9_col = _merged_landsat_collection(rural_ring, date_start, date_end)
+        worldcover = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map").rename("WC")
+        dem = _get_dem(lat_c)
+        urban_mask = worldcover.eq(50)
+        urb_elev_expr = dem.updateMask(urban_mask).reduceRegion(
+            reducer=ee.Reducer.median(),
+            geometry=geometry,
+            scale=250,
+            maxPixels=1e8,
+            bestEffort=True,
+            tileScale=4,
+        ).get("ELEV")
+
+        merged, l8_col, l9_col = _merged_landsat_collection(
+            rural_ring, date_start, end_excl, max_cloud_cover=used_cloud_cover
+        )
         counts = ee.Dictionary(
             {
                 "total": merged.size(),
                 "l8": l8_col.size(),
                 "l9": l9_col.size(),
+                "urb_elev": urb_elev_expr,
             }
         ).getInfo()
 
+        urb_elev_raw = counts.get("urb_elev")
         if (counts.get("total") or 0) < 3:
             date_start = f"{now_year - 3}-01-01"
-            merged, l8_col, l9_col = _merged_landsat_collection(rural_ring, date_start, date_end, max_cloud_cover=45)
+            used_cloud_cover = 45
+            merged, l8_col, l9_col = _merged_landsat_collection(
+                rural_ring, date_start, end_excl, max_cloud_cover=used_cloud_cover
+            )
             counts = ee.Dictionary(
                 {"total": merged.size(), "l8": l8_col.size(), "l9": l9_col.size()}
             ).getInfo()
@@ -258,13 +381,10 @@ class LiveGEEProvider:
             raise RuntimeError("No clear Landsat 8/9 Collection 2 scenes available for this location.")
 
         img = merged.median()
-        worldcover = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map").rename("WC")
-        dem = _get_dem(lat_c)
         built_height = ee.Image("JRC/GHSL/P2023A/GHS_BUILT_H/2018").select("built_height").unmask(0).rename("HEIGHT")
         ghsl_pop = ee.Image("JRC/GHSL/P2023A/GHS_POP/2020").select("population_count").unmask(0).rename("POP")
 
-        # Elevation-controlled Yale SUE-inspired urban vs. rural buffer masks
-        urban_mask = worldcover.eq(50)
+        # Elevation-controlled Yale SUE-inspired urban vs. outer rural buffer masks
         rural_land_mask = (
             worldcover.eq(10)
             .Or(worldcover.eq(20))
@@ -272,29 +392,20 @@ class LiveGEEProvider:
             .Or(worldcover.eq(40))
             .Or(worldcover.eq(60))
         )
-        urb_elev_dict = dem.updateMask(urban_mask).reduceRegion(
-            reducer=ee.Reducer.median(),
-            geometry=geometry,
-            scale=250,
-            maxPixels=1e8,
-            bestEffort=True,
-        )
-        urb_elev = ee.Number(ee.Algorithms.If(urb_elev_dict.get("ELEV"), urb_elev_dict.get("ELEV"), 50))
-        elev_ok = dem.subtract(urb_elev).abs().lte(150.0)
+        urb_elev_num = float(urb_elev_raw) if urb_elev_raw is not None else 50.0
+        elev_ok = dem.subtract(urb_elev_num).abs().lte(150.0)
         rural_ref_mask = rural_land_mask.And(elev_ok)
 
         lst = img.select("LST")
         ndvi = img.select("NDVI")
         ndbi = img.select("NDBI")
         mndwi = img.select("MNDWI")
-        albedo = img.select("ALBEDO")
-        st_qa = img.select("ST_QA_C")
         zone_band = _build_zone_band(worldcover, built_height, ndvi, ndbi, mndwi)
 
-        modis = _modis_diurnal_collection(rural_ring, date_start, date_end)
+        modis = _modis_diurnal_collection(rural_ring, date_start, end_excl)
 
         # Baseline 2015–2017 Landsat 8 median for Before/After comparison
-        baseline_col, _, _ = _merged_landsat_c2_compat(geometry, "2015-01-01", "2017-12-31")
+        baseline_col, _, _ = _merged_landsat_c2_compat(geometry, "2015-01-01", next_day_iso("2017-12-31"))
         baseline_img = ee.Image(
             ee.Algorithms.If(
                 baseline_col.size().gt(0),
@@ -304,43 +415,47 @@ class LiveGEEProvider:
         )
 
         # Batch 1: Core scalars, percentiles, zones, WorldCover areas, MODIS diurnal, GHSL total pop
+        # Split into 4 independent parallel reductions with tileScale to stay under GEE user memory limits.
         p_stats = lst.reduceRegion(
             reducer=ee.Reducer.percentile([2, 90, 98]).combine(ee.Reducer.max(), sharedInputs=True),
             geometry=geometry,
-            scale=100,
+            scale=120,
             maxPixels=1e9,
             bestEffort=True,
+            tileScale=4,
         )
         urban_lst_d = lst.updateMask(urban_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=120, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         rural_lst_d = lst.updateMask(rural_ref_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=rural_ring, scale=150, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=outer_ring, scale=180, maxPixels=1e9, bestEffort=True, tileScale=4
+        )
+        rural_lst_fb_d = lst.updateMask(rural_ref_mask).reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=rural_ring, scale=180, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         fallback_city_lst = lst.reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=120, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         city_spectral = img.select(["NDVI", "ALBEDO", "ST_QA_C"]).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=120, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         baseline_mean = baseline_img.updateMask(urban_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=120, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=150, maxPixels=1e9, bestEffort=True, tileScale=4
         )
 
-        # Grouped zone stats in ONE RPC
         zone_grouped = (
             img.select(["LST", "NDVI", "ALBEDO"])
             .addBands(zone_band)
             .reduceRegion(
                 reducer=ee.Reducer.mean().repeat(3).group(groupField=3, groupName="zone"),
                 geometry=geometry,
-                scale=100,
+                scale=120,
                 maxPixels=1e9,
                 bestEffort=True,
+                tileScale=4,
             )
         )
 
-        # Grouped WorldCover area in ONE RPC
         wc_grouped = (
             ee.Image.pixelArea()
             .addBands(worldcover)
@@ -350,61 +465,86 @@ class LiveGEEProvider:
                 scale=100,
                 maxPixels=1e9,
                 bestEffort=True,
+                tileScale=4,
             )
         )
 
         modis_urb = modis.updateMask(urban_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=1000, maxPixels=1e8, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=1000, maxPixels=1e8, bestEffort=True, tileScale=2
         )
         modis_rur = modis.updateMask(rural_ref_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=rural_ring, scale=1000, maxPixels=1e8, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=outer_ring, scale=1000, maxPixels=1e8, bestEffort=True, tileScale=2
+        )
+        modis_rur_fb = modis.updateMask(rural_ref_mask).reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=rural_ring, scale=1000, maxPixels=1e8, bestEffort=True, tileScale=2
         )
 
         pop_total_d = ghsl_pop.reduceRegion(
-            reducer=ee.Reducer.sum(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.sum(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         pop_density_d = ghsl_pop.multiply(100.0).reduceRegion(  # 100m cell = 0.01 km2 -> *100 = /km2
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         height_mean_d = built_height.updateMask(urban_mask).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.mean(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True, tileScale=4
         )
 
-        batch1 = ee.Dictionary(
+        group_a = ee.Dictionary(
             {
                 "p_stats": p_stats,
                 "urban_lst": urban_lst_d.get("LST"),
                 "rural_lst": rural_lst_d.get("LST"),
+                "rural_lst_fb": rural_lst_fb_d.get("LST"),
                 "fallback_lst": fallback_city_lst.get("LST"),
                 "spectral": city_spectral,
-                "baseline_lst": baseline_mean.get("LST"),
                 "zone_grouped": zone_grouped,
-                "wc_grouped": wc_grouped,
+            }
+        )
+        group_b = ee.Dictionary({"baseline_lst": baseline_mean.get("LST")})
+        group_c = ee.Dictionary(
+            {
                 "modis_urb": modis_urb,
                 "modis_rur": modis_rur,
+                "modis_rur_fb": modis_rur_fb,
+            }
+        )
+        group_d = ee.Dictionary(
+            {
+                "wc_grouped": wc_grouped,
                 "pop_total": pop_total_d.get("POP"),
                 "pop_density": pop_density_d.get("POP"),
                 "mean_height": height_mean_d.get("HEIGHT"),
             }
-        ).getInfo()
+        )
 
-        city_mean_val = float(batch1.get("fallback_lst") or 34.0)
-        urban_lst = float(batch1.get("urban_lst") if batch1.get("urban_lst") is not None else city_mean_val)
-        rural_lst = float(batch1.get("rural_lst") if batch1.get("rural_lst") is not None else (city_mean_val - 2.0))
+        batch1: dict = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(g.getInfo) for g in (group_a, group_b, group_c, group_d)]
+            for fut in futs:
+                batch1.update(fut.result() or {})
+
+        city_mean_val = float(batch1["fallback_lst"]) if batch1.get("fallback_lst") is not None else 34.0
+        urban_lst = float(batch1["urban_lst"]) if batch1.get("urban_lst") is not None else city_mean_val
+        if batch1.get("rural_lst") is not None:
+            rural_lst = float(batch1["rural_lst"])
+        elif batch1.get("rural_lst_fb") is not None:
+            rural_lst = float(batch1["rural_lst_fb"])
+        else:
+            rural_lst = city_mean_val - 2.0
         uhi_intensity = round(urban_lst - rural_lst, 2)
 
         p_dict = batch1.get("p_stats") or {}
-        p2_lst = float(p_dict.get("LST_p2") if p_dict.get("LST_p2") is not None else (rural_lst - 4.0))
-        p90_lst = float(p_dict.get("LST_p90") if p_dict.get("LST_p90") is not None else (urban_lst + 3.0))
-        p98_lst = float(p_dict.get("LST_p98") if p_dict.get("LST_p98") is not None else (urban_lst + 6.0))
-        peak_lst = float(p_dict.get("LST_max") if p_dict.get("LST_max") is not None else p98_lst)
+        p2_lst = float(p_dict["LST_p2"]) if p_dict.get("LST_p2") is not None else (rural_lst - 4.0)
+        p90_lst = float(p_dict["LST_p90"]) if p_dict.get("LST_p90") is not None else (urban_lst + 3.0)
+        p98_lst = float(p_dict["LST_p98"]) if p_dict.get("LST_p98") is not None else (urban_lst + 6.0)
+        peak_lst = float(p_dict["LST_max"]) if p_dict.get("LST_max") is not None else p98_lst
 
         spectral = batch1.get("spectral") or {}
-        avg_ndvi = round(float(spectral.get("NDVI") or 0.22), 3)
-        avg_albedo = round(float(spectral.get("ALBEDO") or 0.16), 3)
-        st_qa_c = round(float(spectral.get("ST_QA_C") or 1.4), 2)
+        avg_ndvi = round(float(spectral["NDVI"]), 3) if spectral.get("NDVI") is not None else 0.22
+        avg_albedo = round(float(spectral["ALBEDO"]), 3) if spectral.get("ALBEDO") is not None else 0.16
+        st_qa_c = round(float(spectral["ST_QA_C"]), 2) if spectral.get("ST_QA_C") is not None else 1.4
 
-        baseline_lst = float(batch1.get("baseline_lst") if batch1.get("baseline_lst") is not None else (urban_lst - 0.6))
+        baseline_lst = float(batch1["baseline_lst"]) if batch1.get("baseline_lst") is not None else (urban_lst - 0.6)
         decade_delta_c = round(urban_lst - baseline_lst, 2)
 
         # Parse WorldCover area breakdown -> 100% normalized
@@ -412,14 +552,13 @@ class LiveGEEProvider:
         raw_wc = {10: 0.0, 20: 0.0, 30: 0.0, 40: 0.0, 50: 0.0, 60: 0.0, 80: 0.0}
         other_area = 0.0
         for g in wc_groups:
-            code = int(g.get("wc", -1))
-            area = float(g.get("sum") or 0.0)
+            code = int(g["wc"]) if g.get("wc") is not None else -1
+            area = float(g["sum"]) if g.get("sum") is not None else 0.0
             if code in raw_wc:
                 raw_wc[code] += area
             else:
                 other_area += area
 
-        total_area_m2 = sum(raw_wc.values()) + other_area
         built_up_area_km2 = round((raw_wc[50] / 1e6), 2) if raw_wc[50] > 0 else round(city_info["city_area_km2"] * 0.45, 2)
 
         land_cover = normalize_land_cover(
@@ -436,60 +575,66 @@ class LiveGEEProvider:
         zone_stats = {}
         zone_groups = (batch1.get("zone_grouped") or {}).get("groups") or []
         for g in zone_groups:
-            zid = int(g.get("zone", 0))
+            zid = int(g["zone"]) if g.get("zone") is not None else 0
             zname = _ZONE_ID_TO_NAME.get(zid)
             means = g.get("mean") or []
             if zname and len(means) >= 3 and means[0] is not None:
                 zone_stats[zname] = {
                     "lst": round(float(means[0]), 2),
-                    "ndvi": round(float(means[1] or 0.0), 3),
-                    "albedo": round(float(means[2] or 0.0), 3),
+                    "ndvi": round(float(means[1]), 3) if means[1] is not None else 0.0,
+                    "albedo": round(float(means[2]), 3) if means[2] is not None else 0.0,
                 }
         for zname in ("CBD", "Industrial", "Residential", "Suburban", "Parks", "Water"):
             zone_stats.setdefault(zname, {"lst": round(rural_lst, 2), "ndvi": avg_ndvi, "albedo": avg_albedo})
 
-        # Diurnal MODIS
+        # Diurnal MODIS (prefer outer_ring rural, fallback to rural_ring if empty)
         m_urb = batch1.get("modis_urb") or {}
         m_rur = batch1.get("modis_rur") or {}
+        m_rur_fb = batch1.get("modis_rur_fb") or {}
         night_u = round(float(m_urb["MODIS_NIGHT"]), 2) if m_urb.get("MODIS_NIGHT") is not None else None
-        night_r = round(float(m_rur["MODIS_NIGHT"]), 2) if m_rur.get("MODIS_NIGHT") is not None else None
+        raw_night_r = m_rur.get("MODIS_NIGHT") if m_rur.get("MODIS_NIGHT") is not None else m_rur_fb.get("MODIS_NIGHT")
+        night_r = round(float(raw_night_r), 2) if raw_night_r is not None else None
         night_uhi = round(night_u - night_r, 2) if (night_u is not None and night_r is not None) else None
+
+        raw_day_r = m_rur.get("MODIS_DAY") if m_rur.get("MODIS_DAY") is not None else m_rur_fb.get("MODIS_DAY")
         day_m_uhi = (
-            round(float(m_urb["MODIS_DAY"]) - float(m_rur["MODIS_DAY"]), 2)
-            if (m_urb.get("MODIS_DAY") is not None and m_rur.get("MODIS_DAY") is not None)
+            round(float(m_urb["MODIS_DAY"]) - float(raw_day_r), 2)
+            if (m_urb.get("MODIS_DAY") is not None and raw_day_r is not None)
             else None
         )
 
         # Batch 2: Exposed pop (> p90_lst), Hotspot sample, NDVI-LST scatter
+        # Fetch FeatureCollections directly (wrapping in ee.Dictionary omits features).
         pop_exposed_d = ghsl_pop.updateMask(lst.gte(p90_lst)).reduceRegion(
-            reducer=ee.Reducer.sum(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True
+            reducer=ee.Reducer.sum(), geometry=geometry, scale=100, maxPixels=1e9, bestEffort=True, tileScale=4
         )
         hotspot_fc = (
             img.select(["LST", "NDVI", "NDBI", "ALBEDO"])
             .addBands(zone_band)
             .addBands(ghsl_pop.multiply(100.0).rename("POP_KM2"))
             .updateMask(lst.gte(p90_lst).And(worldcover.neq(80)))
-            .sample(region=geometry, scale=90, numPixels=1200, seed=42, geometries=True)
+            .sample(region=geometry, scale=90, numPixels=1200, seed=42, geometries=True, tileScale=4)
         )
         scatter_fc = img.select(["NDVI", "LST"]).sample(
-            region=geometry, scale=300, numPixels=300, seed=42
+            region=geometry, scale=300, numPixels=300, seed=42, tileScale=4
         )
 
-        batch2 = ee.Dictionary(
-            {
-                "pop_exposed": pop_exposed_d.get("POP"),
-                "hotspots": hotspot_fc,
-                "scatter": scatter_fc,
-            }
-        ).getInfo()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            pop_fut = pool.submit(pop_exposed_d.getInfo)
+            hs_fut = pool.submit(hotspot_fc.getInfo)
+            sc_fut = pool.submit(scatter_fc.getInfo)
+            pop_exposed_res = pop_fut.result() or {}
+            hotspots_res = hs_fut.result() or {}
+            scatter_res = sc_fut.result() or {}
 
-        total_pop = max(0, int(round(float(batch1.get("pop_total") or 0))))
-        exposed_pop = max(0, int(round(float(batch2.get("pop_exposed") or 0))))
+        total_pop = max(0, int(round(float(batch1["pop_total"]))) if batch1.get("pop_total") is not None else 0)
+        exposed_pop_val = pop_exposed_res.get("POP")
+        exposed_pop = max(0, int(round(float(exposed_pop_val))) if exposed_pop_val is not None else 0)
         exposed_pct = round((exposed_pop / total_pop) * 100.0, 1) if total_pop > 0 else 0.0
 
         # Parse hotspots + Spatial NMS + reverse geocode
         raw_candidates = []
-        for f in (batch2.get("hotspots") or {}).get("features", []):
+        for f in hotspots_res.get("features", []):
             coords = (f.get("geometry") or {}).get("coordinates")
             props = f.get("properties") or {}
             if not coords or len(coords) < 2 or props.get("LST") is None:
@@ -500,8 +645,9 @@ class LiveGEEProvider:
             ndvi_v = round(float(props["NDVI"]), 3) if props.get("NDVI") is not None else None
             ndbi_v = round(float(props["NDBI"]), 3) if props.get("NDBI") is not None else None
             alb_v = round(float(props["ALBEDO"]), 3) if props.get("ALBEDO") is not None else None
-            pop_d = round(float(props.get("POP_KM2") or 0.0), 1)
-            zname = _ZONE_ID_TO_NAME.get(int(props.get("ZONE") or 4), "Mixed")
+            pop_d = round(float(props["POP_KM2"]), 1) if props.get("POP_KM2") is not None else 0.0
+            zid = int(props["ZONE"]) if props.get("ZONE") is not None else 4
+            zname = _ZONE_ID_TO_NAME.get(zid, "Mixed")
             raw_candidates.append(
                 {
                     "lat": round(float(coords[1]), 5),
@@ -521,7 +667,7 @@ class LiveGEEProvider:
 
         hotspots = deduplicate_hotspots_nms(raw_candidates, bbox, top_k=8)
         for idx, h in enumerate(hotspots):
-            loc = reverse_geocode(h["lat"], h["lng"]) if idx < 6 else None
+            loc = reverse_geocode(h["lat"], h["lng"]) if idx < 3 else None
             h["location"] = loc or f"{h['zone']} Sector #{idx + 1}"
             h["reason"] = explain_hotspot(
                 h["zone"], h["lst"], rural_lst, h.get("ndvi"), h.get("ndbi"), h.get("albedo"), h.get("pop_density")
@@ -529,44 +675,27 @@ class LiveGEEProvider:
 
         # Scatter + OLS Regression
         scatter_pts = []
-        for f in (batch2.get("scatter") or {}).get("features", []):
+        for f in scatter_res.get("features", []):
             props = f.get("properties") or {}
             if props.get("NDVI") is not None and props.get("LST") is not None:
                 scatter_pts.append({"ndvi": round(float(props["NDVI"]), 3), "lst": round(float(props["LST"]), 2)})
         regression = compute_ndvi_lst_regression(scatter_pts)
 
-        # Adaptive tile stretch
+        # Adaptive tile stretch & parallel getMapId minting
         lst_min = round(p2_lst, 1)
         lst_max = round(max(p98_lst, lst_min + 12.0), 1)
+        night_min = round(lst_min - 11.0, 1)
+        night_max = round(lst_max - 11.0, 1)
 
-        anom_img = lst.subtract(rural_lst)
-        severity_img = (
-            ee.Image(1)
-            .where(anom_img.gte(1.0), 2)
-            .where(anom_img.gte(2.5), 3)
-            .where(anom_img.gte(4.0), 4)
-            .where(anom_img.gte(5.5), 5)
-            .updateMask(anom_img.gte(0.0))
+        tile_urls = self.mint_tile_urls(
+            city_info,
+            lst_min,
+            lst_max,
+            rural_lst,
+            date_start,
+            date_end,
+            max_cloud_cover=used_cloud_cover,
         )
-        vuln_img = (
-            anom_img.clamp(0.0, 8.0).divide(8.0).multiply(0.55)
-            .add(ghsl_pop.multiply(100.0).add(1.0).log().divide(10.2).clamp(0.0, 1.0).multiply(0.25))
-            .add(ee.Image(0.6).subtract(ndvi).divide(0.7).clamp(0.0, 1.0).multiply(0.20))
-            .multiply(100.0)
-        )
-
-        shared_lst_vis = {"min": lst_min, "max": lst_max, "palette": LST_PALETTE}
-        lst_tile_url = lst.clip(geometry).getMapId(shared_lst_vis)["tile_fetcher"].url_format
-        tile_urls = {
-            "lst_tile_url": lst_tile_url,
-            "severity_tile_url": severity_img.clip(geometry).getMapId({"min": 1, "max": 5, "palette": SEVERITY_PALETTE})["tile_fetcher"].url_format,
-            "ndvi_tile_url": ndvi.clip(geometry).getMapId({"min": -0.2, "max": 0.8, "palette": ["#ef4444", "#fde047", "#4ade80", "#15803d"]})["tile_fetcher"].url_format,
-            "albedo_tile_url": albedo.clip(geometry).getMapId({"min": 0.05, "max": 0.45, "palette": ["#1e1b4b", "#4338ca", "#38bdf8", "#f8fafc"]})["tile_fetcher"].url_format,
-            "night_lst_tile_url": modis.select("MODIS_NIGHT").clip(geometry).getMapId({"min": lst_min - 12.0, "max": lst_max - 10.0, "palette": ["#0f172a", "#1d4ed8", "#f97316", "#ef4444"]})["tile_fetcher"].url_format,
-            "vulnerability_tile_url": vuln_img.clip(geometry).getMapId({"min": 10, "max": 90, "palette": ["#0284c7", "#facc15", "#f97316", "#b91c1c"]})["tile_fetcher"].url_format,
-            "before_tile_url": baseline_img.clip(geometry).getMapId(shared_lst_vis)["tile_fetcher"].url_format,
-            "after_tile_url": lst_tile_url,
-        }
 
         return {
             "city": city_info["city"],
@@ -598,6 +727,8 @@ class LiveGEEProvider:
                 "ndvi_max": 0.8,
                 "albedo_min": 0.05,
                 "albedo_max": 0.45,
+                "night_min": night_min,
+                "night_max": night_max,
                 "before_period": "2015–2017",
                 "after_period": f"{date_start[:4]}–{date_end[:4]}",
                 "baseline_lst": round(baseline_lst, 2),
@@ -618,8 +749,8 @@ class LiveGEEProvider:
                 "total_population": total_pop,
                 "exposed_extreme_pop": exposed_pop,
                 "exposed_pct": exposed_pct,
-                "mean_pop_density_km2": round(float(batch1.get("pop_density") or 0.0), 1),
-                "mean_building_height_m": round(float(batch1.get("mean_height") or 0.0), 1),
+                "mean_pop_density_km2": round(float(batch1["pop_density"]), 1) if batch1.get("pop_density") is not None else 0.0,
+                "mean_building_height_m": round(float(batch1["mean_height"]), 1) if batch1.get("mean_height") is not None else 0.0,
             },
             "provenance": {
                 "data_mode": "live_gee",
@@ -639,21 +770,21 @@ class LiveGEEProvider:
                 "date_end": date_end,
                 "lst_uncertainty_c": st_qa_c,
                 "elevation_band_m": 150.0,
-                "rural_reference_method": "Elevation-matched (±150m) non-urban 10km buffer (Yale SUE-inspired)",
+                "rural_reference_method": "Elevation-matched (±150m) non-urban 10km outer ring (Yale SUE-inspired)",
                 "city_area_km2": city_info["city_area_km2"],
                 "built_up_area_km2": built_up_area_km2,
+                "max_cloud_cover": used_cloud_cover,
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             },
         }
 
     def get_historical_trend(self, city_info: dict, years: list[int] | None = None) -> dict:
         initialize_gee(self.project_id)
+        lat_c, lng_c = float(city_info["lat"]), float(city_info["lng"])
         if years is None:
-            now_y = datetime.now(timezone.utc).year
-            years = list(range(2015, min(now_y, 2025) + 1))
+            years = default_trend_years(lat_c, lng_c)
 
         geometry = _bbox_to_geometry(city_info["bbox"])
-        lat_c, lng_c = float(city_info["lat"]), float(city_info["lng"])
         worldcover = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
         urb_mask = worldcover.eq(50)
         sub_mask = worldcover.eq(40).Or(worldcover.eq(60))
@@ -663,16 +794,16 @@ class LiveGEEProvider:
 
         def _per_year(y_num):
             y = ee.Number(y_num).int()
-            # Build peak summer window server-side matching climate regime
+            # Server-side exclusive upper bounds matching climate regime
             if 5.0 <= lat_c <= 32.0 and 65.0 <= lng_c <= 105.0:
                 s_dt = ee.Date.fromYMD(y, 3, 1)
-                e_dt = ee.Date.fromYMD(y, 5, 31)
+                e_dt = ee.Date.fromYMD(y, 6, 1)
             elif lat_c < 0.0:
                 s_dt = ee.Date.fromYMD(y.subtract(1), 12, 1)
-                e_dt = ee.Date.fromYMD(y, 2, 28)
+                e_dt = ee.Date.fromYMD(y, 3, 1)
             else:
                 s_dt = ee.Date.fromYMD(y, 6, 1)
-                e_dt = ee.Date.fromYMD(y, 8, 31)
+                e_dt = ee.Date.fromYMD(y, 9, 1)
 
             col = (
                 ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
@@ -721,7 +852,7 @@ class LiveGEEProvider:
                     "suburban": s,
                     "green": g,
                     "suhi": suhi,
-                    "scene_count": int(item.get("scene_count") or 0),
+                    "scene_count": int(item["scene_count"]) if item.get("scene_count") is not None else 0,
                 }
             )
 
@@ -737,17 +868,36 @@ class LiveGEEProvider:
 
     def get_seasonal_data(self, city_info: dict, year: int = 2024) -> dict:
         initialize_gee(self.project_id)
+        lat_c = float(city_info["lat"])
+        lng_c = float(city_info["lng"])
         geometry = _bbox_to_geometry(city_info["bbox"])
         rural_ring = geometry.buffer(10_000)
-        worldcover = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
-        urb_mask = worldcover.eq(50)
-        rur_mask = worldcover.eq(10).Or(worldcover.eq(20)).Or(worldcover.eq(30)).Or(worldcover.eq(40)).Or(worldcover.eq(60))
+        outer_ring = rural_ring.difference(geometry)
 
-        regime, windows = get_climate_seasons(float(city_info["lat"]), float(city_info["lng"]), year)
+        worldcover = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
+        dem = _get_dem(lat_c)
+        urb_mask = worldcover.eq(50)
+        rural_land_mask = worldcover.eq(10).Or(worldcover.eq(20)).Or(worldcover.eq(30)).Or(worldcover.eq(40)).Or(worldcover.eq(60))
+
+        urb_elev_dict = dem.updateMask(urb_mask).reduceRegion(
+            reducer=ee.Reducer.median(),
+            geometry=geometry,
+            scale=250,
+            maxPixels=1e8,
+            bestEffort=True,
+        )
+        urb_elev_val = urb_elev_dict.get("ELEV")
+        urb_elev = ee.Number(
+            ee.Algorithms.If(ee.Algorithms.IsEqual(urb_elev_val, None), 50, urb_elev_val)
+        )
+        rur_mask = rural_land_mask.And(dem.subtract(urb_elev).abs().lte(150.0))
+
+        regime, windows = get_climate_seasons(lat_c, lng_c, year)
 
         def _per_season(w):
             d = ee.Dictionary(w)
-            col, _, _ = _merged_landsat_collection(rural_ring, d.get("start"), d.get("end"), max_cloud_cover=45)
+            end_excl = ee.Date(d.get("end")).advance(1, "day")
+            col, _, _ = _merged_landsat_collection(rural_ring, d.get("start"), end_excl, max_cloud_cover=45)
             sc = col.size()
             med = ee.Image(
                 ee.Algorithms.If(
@@ -763,7 +913,7 @@ class LiveGEEProvider:
             )
             r_lst = ee.Algorithms.If(
                 sc.gt(0),
-                med.select("LST").updateMask(rur_mask).reduceRegion(ee.Reducer.mean(), rural_ring, 200, maxPixels=1e8, bestEffort=True).get("LST"),
+                med.select("LST").updateMask(rur_mask).reduceRegion(ee.Reducer.mean(), outer_ring, 200, maxPixels=1e8, bestEffort=True).get("LST"),
                 None,
             )
             c_ndvi = ee.Algorithms.If(
@@ -795,7 +945,7 @@ class LiveGEEProvider:
                     "rural_lst": r,
                     "uhi_intensity": round(u - r, 2) if (u is not None and r is not None) else None,
                     "ndvi": round(float(row["ndvi"]), 3) if row.get("ndvi") is not None else None,
-                    "scene_count": int(row.get("scene_count") or 0),
+                    "scene_count": int(row["scene_count"]) if row.get("scene_count") is not None else 0,
                     "start": row["start"],
                     "end": row["end"],
                 }
@@ -809,16 +959,82 @@ class LiveGEEProvider:
             "provenance_mode": "live_gee",
         }
 
-    def inspect_point(self, city_info: dict, lat: float, lng: float, rural_baseline: float = 34.0) -> dict:
+    def inspect_point(
+        self,
+        city_info: dict,
+        lat: float,
+        lng: float,
+        context: Optional[dict | float] = None,
+    ) -> dict:
         initialize_gee(self.project_id)
+        if isinstance(context, dict) and context.get("rural_lst") is not None:
+            rural_baseline = float(context["rural_lst"])
+        elif isinstance(context, (int, float)):
+            rural_baseline = float(context)
+        else:
+            rural_baseline = 34.0
+
         pt = ee.Geometry.Point([lng, lat]).buffer(45)
-        now_year = datetime.now(timezone.utc).year
-        col, _, _ = _merged_landsat_collection(pt.buffer(500), f"{now_year - 2}-01-01", f"{now_year}-12-31", max_cloud_cover=45)
-        img = col.median()
+        today_date = datetime.now(timezone.utc).date()
+        now_year = today_date.year
+        end_excl = next_day_iso(today_date.isoformat())
+
+        col, _, _ = _merged_landsat_collection(
+            pt.buffer(500), f"{now_year - 2}-01-01", end_excl, max_cloud_cover=45
+        )
+        scene_count = int(col.size().getInfo() or 0)
+        if scene_count == 0:
+            col, _, _ = _merged_landsat_collection(
+                pt.buffer(500), f"{now_year - 3}-01-01", end_excl, max_cloud_cover=60
+            )
+            scene_count = int(col.size().getInfo() or 0)
+
         wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map").rename("WC")
         dem = _get_dem(lat)
         bh = ee.Image("JRC/GHSL/P2023A/GHS_BUILT_H/2018").select("built_height").unmask(0).rename("HEIGHT")
         pop = ee.Image("JRC/GHSL/P2023A/GHS_POP/2020").select("population_count").unmask(0).multiply(100.0).rename("POP_KM2")
+
+        if scene_count == 0:
+            static_vals = (
+                ee.Image.cat([wc, dem, bh, pop])
+                .reduceRegion(reducer=ee.Reducer.first(), geometry=pt, scale=30)
+                .getInfo()
+            ) or {}
+            wc_code = int(static_vals["WC"]) if static_vals.get("WC") is not None else 50
+            if wc_code == 80:
+                zname = "Water"
+            elif wc_code in (10, 20, 30):
+                zname = "Parks"
+            elif wc_code == 50:
+                zname = "Residential"
+            else:
+                zname = "Suburban"
+            tier, label = classify_severity_tier(0.0)
+            pop_d = round(float(static_vals["POP_KM2"]), 1) if static_vals.get("POP_KM2") is not None else 0.0
+            loc = reverse_geocode(lat, lng) or f"{zname} Point"
+            return {
+                "lat": round(lat, 5),
+                "lng": round(lng, 5),
+                "location": loc,
+                "lst": round(rural_baseline, 2),
+                "lst_anomaly": 0.0,
+                "severity_tier": tier,
+                "severity_label": label,
+                "ndvi": None,
+                "ndbi": None,
+                "mndwi": None,
+                "albedo": None,
+                "emissivity": None,
+                "land_cover_class": _WORLDCOVER_NAMES.get(wc_code, "Mixed"),
+                "zone": zname,
+                "elevation_m": round(float(static_vals["ELEV"]), 1) if static_vals.get("ELEV") is not None else None,
+                "building_height_m": round(float(static_vals["HEIGHT"]), 1) if static_vals.get("HEIGHT") is not None else None,
+                "pop_density_km2": pop_d,
+                "data_mode": "live_gee",
+                "explanation": "No cloud-free Landsat 8/9 thermal scenes were available at this coordinate; static land-cover and exposure layers are shown.",
+            }
+
+        img = col.median()
         zone_b = _build_zone_band(wc, bh, img.select("NDVI"), img.select("NDBI"), img.select("MNDWI"))
 
         vals = (
@@ -827,17 +1043,18 @@ class LiveGEEProvider:
             .getInfo()
         ) or {}
 
-        lst_v = float(vals.get("LST") if vals.get("LST") is not None else rural_baseline)
+        lst_v = float(vals["LST"]) if vals.get("LST") is not None else rural_baseline
         anom = round(lst_v - rural_baseline, 2)
         tier, label = classify_severity_tier(anom)
-        wc_code = int(vals.get("WC") or 50)
-        zname = _ZONE_ID_TO_NAME.get(int(vals.get("ZONE") or 4), "Mixed")
+        wc_code = int(vals["WC"]) if vals.get("WC") is not None else 50
+        zid = int(vals["ZONE"]) if vals.get("ZONE") is not None else 4
+        zname = _ZONE_ID_TO_NAME.get(zid, "Mixed")
         ndvi_v = round(float(vals["NDVI"]), 3) if vals.get("NDVI") is not None else None
         ndbi_v = round(float(vals["NDBI"]), 3) if vals.get("NDBI") is not None else None
         mndwi_v = round(float(vals["MNDWI"]), 3) if vals.get("MNDWI") is not None else None
         alb_v = round(float(vals["ALBEDO"]), 3) if vals.get("ALBEDO") is not None else None
         emis_v = round(float(vals["EMIS"]), 4) if vals.get("EMIS") is not None else None
-        pop_d = round(float(vals.get("POP_KM2") or 0.0), 1)
+        pop_d = round(float(vals["POP_KM2"]), 1) if vals.get("POP_KM2") is not None else 0.0
         loc = reverse_geocode(lat, lng) or f"{zname} Point"
 
         return {

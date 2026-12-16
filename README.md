@@ -9,7 +9,7 @@ A production-ready full-stack Earth-Observation platform for quantifying, mappin
 - 🛰️ **USGS Collection 2 Level-2 Physics** — Native `ST_B10` (`DN × 0.00341802 + 149.0 - 273.15`) ASTER-GED emissivity-corrected LST, `ST_QA` uncertainty (`±°C`), strict `QA_PIXEL` bits `0–5` + `QA_RADSAT` cloud/cirrus/shadow/snow masking, scaled `SR_B2–SR_B7` optical reflectance, and Liang (2001) shortwave broadband albedo.
 - 🏔️ **Yale SUE-Inspired Rural Baseline** — Compares `ESA/WorldCover/v200` built-up pixels (`class 50`) against an elevation-controlled (`±150 m` DEM band via SRTM / Copernicus GLO-30) non-urban `10 km` rural buffer, supporting both positive UHI and negative Desert Oasis Cool Island signatures.
 - 🌙 **Diurnal & Equity Intelligence** — MODIS Terra + Aqua (`MOD11A2` / `MYD11A2`) day/night SUHI paired with `JRC/GHSL/P2023A/GHS_POP` population exposure (`> P90` LST) and `GHS_BUILT_H` building height.
-- 🗺️ **6-Layer Interactive Thermal GIS** — CARTO Dark Matter, Esri Satellite, and OSM basemaps with toggleable `30m LST`, `5-Tier TPL Severity`, `NDVI`, `Albedo`, `MODIS Night`, and `Heat Risk` overlays, dynamic calibrated legends, Spatial-NMS hotspots, and click-anywhere `/api/inspect` 30 m pixel inspection.
+- 🗺️ **6-Layer Interactive Thermal GIS** — Esri Dark Canvas, Esri Satellite, and OSM basemaps with toggleable `30m LST`, `5-Tier TPL Severity`, `NDVI`, `Albedo`, `MODIS Night`, and `Heat Risk` overlays, dynamic calibrated legends, Spatial-NMS hotspots, and click-anywhere `/api/inspect` 30 m pixel inspection.
 - ⏱️ **Real Multi-Decade Swipe & Trends** — Synchronized `2015–2017` vs. current thermal map swipe on a shared stretch, real Urban / Peri-Urban / Green Belt multi-year trends (`°C/decade`), OLS NDVI–LST regression (`r`, `R²`, `p-value`), and hemisphere/monsoon-aware seasonal analysis.
 - ⚙️ **Calibrated Mitigation Simulator** — EPA/Santamouris diminishing-returns model modulated by built-up area, vegetation deficit, and relative humidity, estimating both surface LST drop, 2 m air temperature drop, i-Tree CO₂ sequestration (`t/yr`), and cooling energy savings (`%`).
 - 🤖 **Structured AI Advisory + Rule Fallback** — Official `google-genai` SDK with strict Pydantic `response_schema` and deterministic scientific fallback if no key is configured.
@@ -27,8 +27,12 @@ GEE_PROJECT=your-gcp-earth-engine-project-id
 DATA_MODE=auto          # auto | gee | fallback
 GEMINI_API_KEY=your-gemini-api-key
 GEMINI_MODEL=gemini-3.5-flash
+GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
 CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 CACHE_DB_PATH=data/uhi_cache.db
+CACHE_MAX_ENTRIES=5000
+GEE_TILE_TTL_S=1800
+RATE_LIMIT_ENABLED=true
 LOG_LEVEL=INFO
 ```
 
@@ -89,6 +93,7 @@ npm run build
 | `/api/geocode?q=` | `GET` | Cached worldwide Nominatim city autocomplete |
 | `/api/analyze?city=` | `GET` | Full EO, diurnal, population, weather, regression, tiles & mitigation payload |
 | `/api/analyze/stream?city=` | `GET` | SSE real-time pipeline progress stream |
+| `/api/tiles/fallback/{city_key}/{layer}/{z}/{x}/{y}.png` | `GET` | Synthetic fallback RGBA PNG raster tiles (`fallback_demo` / circuit-breaker recovery) |
 | `/api/inspect?city=&lat=&lng=` | `GET` | 30 m pixel inspection (LST, anomaly, spectral indices, WorldCover, population) |
 | `/api/trend?city=` | `GET` | Multi-year Urban / Peri-Urban / Green Canopy LST trend + `°C/decade` |
 | `/api/seasonal?city=&year=` | `GET` | Climate-regime seasonal LST, SUHI delta & NDVI |

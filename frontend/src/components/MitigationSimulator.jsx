@@ -14,6 +14,7 @@ function SliderRow({ label, value, setValue, max, color }) {
       </div>
       <input
         type="range"
+        aria-label={label}
         min={0}
         max={max}
         value={value}
@@ -48,35 +49,42 @@ function HalfGauge({ baseUHI, newUHI }) {
   const basePt = toXY(safeBase)
 
   return (
-    <svg viewBox="0 0 220 140" style={{ width: '100%', maxWidth: 260, display: 'block', margin: '0 auto' }}>
-      <path d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
-        fill="none" stroke="#0e2a45" strokeWidth={stroke} strokeLinecap="round" />
-
-      {safeBase > 0 && (
+    <div>
+      <svg viewBox="0 0 220 140" style={{ width: '100%', maxWidth: 260, display: 'block', margin: '0 auto' }}>
         <path d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
-          fill="none" stroke="#ea6a28" strokeWidth={stroke}
-          strokeLinecap="round" strokeDasharray={`${baseDash} ${circumf}`} />
+          fill="none" stroke="#0e2a45" strokeWidth={stroke} strokeLinecap="round" />
+
+        {safeBase > 0 && (
+          <path d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
+            fill="none" stroke="#ea6a28" strokeWidth={stroke}
+            strokeLinecap="round" strokeDasharray={`${baseDash} ${circumf}`} />
+        )}
+
+        <path d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
+          fill="none" stroke="#10b981" strokeWidth={stroke - 6}
+          strokeLinecap="round" strokeDasharray={`${newDash} ${circumf}`} />
+
+        <line x1={cx} y1={cy} x2={basePt.x} y2={basePt.y} stroke="#ea6a28" strokeWidth={2} strokeLinecap="round" />
+        <line x1={cx} y1={cy} x2={afterPt.x} y2={afterPt.y} stroke="#10b981" strokeWidth={2} strokeLinecap="round" />
+        <circle cx={cx} cy={cy} r={5} fill="#c8dff0" />
+
+        <text x={cx - r - 4} y={cy + 16} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">0</text>
+        <text x={cx + r + 4} y={cy + 16} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">{maxVal.toFixed(1)}</text>
+        <text x={cx} y={cy - r - 10} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">{(maxVal / 2).toFixed(1)}</text>
+
+        <text x={cx - 34} y={cy + 28} textAnchor="middle" fill="#10b981" fontSize="11" fontFamily="Share Tech Mono">
+          {Number(newUHI).toFixed(2)}°C
+        </text>
+        <text x={cx + 34} y={cy + 28} textAnchor="middle" fill="#ea6a28" fontSize="11" fontFamily="Share Tech Mono">
+          {Number(baseUHI).toFixed(2)}°C
+        </text>
+      </svg>
+      {baseUHI < 0 && (
+        <div style={{ textAlign: 'center', fontFamily: 'Share Tech Mono', fontSize: 10, color: 'var(--cool2)', marginTop: 4 }}>
+          Oasis Cool Island active (negative UHI)
+        </div>
       )}
-
-      <path d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
-        fill="none" stroke="#10b981" strokeWidth={stroke - 6}
-        strokeLinecap="round" strokeDasharray={`${newDash} ${circumf}`} />
-
-      <line x1={cx} y1={cy} x2={basePt.x} y2={basePt.y} stroke="#ea6a28" strokeWidth={2} strokeLinecap="round" />
-      <line x1={cx} y1={cy} x2={afterPt.x} y2={afterPt.y} stroke="#10b981" strokeWidth={2} strokeLinecap="round" />
-      <circle cx={cx} cy={cy} r={5} fill="#c8dff0" />
-
-      <text x={cx - r - 4} y={cy + 16} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">0</text>
-      <text x={cx + r + 4} y={cy + 16} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">{maxVal.toFixed(1)}</text>
-      <text x={cx} y={cy - r - 10} textAnchor="middle" fill="var(--dim)" fontSize="9" fontFamily="Share Tech Mono">{(maxVal / 2).toFixed(1)}</text>
-
-      <text x={cx - 34} y={cy + 28} textAnchor="middle" fill="#10b981" fontSize="11" fontFamily="Share Tech Mono">
-        {Number(newUHI).toFixed(2)}°C
-      </text>
-      <text x={cx + 34} y={cy + 28} textAnchor="middle" fill="#ea6a28" fontSize="11" fontFamily="Share Tech Mono">
-        {Number(baseUHI).toFixed(2)}°C
-      </text>
-    </svg>
+    </div>
   )
 }
 
@@ -87,13 +95,26 @@ export default function MitigationSimulator({
   avgNdvi = 0.2,
   humidityPct = 55,
 }) {
+  const [prevCity, setPrevCity] = useState(cityName)
   const [greenPct, setGreenPct] = useState(0)
   const [roofPct, setRoofPct] = useState(0)
   const [waterPct, setWaterPct] = useState(0)
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
 
-  // Synced EPA / Santamouris diminishing-returns preview
+  if (prevCity !== cityName) {
+    setPrevCity(cityName)
+    setGreenPct(0)
+    setRoofPct(0)
+    setWaterPct(0)
+    setResult(null)
+  }
+
+  const updateGreen = (val) => { setGreenPct(val); setResult(null) }
+  const updateRoof = (val) => { setRoofPct(val); setResult(null) }
+  const updateWater = (val) => { setWaterPct(val); setResult(null) }
+
+  // Synced EPA / Santamouris diminishing-returns preview matching backend mitigation_engine.py
   const vegDeficit = Math.max(0.65, Math.min(1.25, 1.15 - avgNdvi))
   const humidityFactor = Math.max(0.55, Math.min(1.15, 1.25 - 0.007 * humidityPct))
   const rawDrop =
@@ -106,8 +127,8 @@ export default function MitigationSimulator({
   const newUHI = baseUHI >= 0
     ? Number(Math.max(0, baseUHI - lstDrop).toFixed(2))
     : Number((baseUHI - lstDrop * 0.3).toFixed(2))
-  const addedHa = builtUpAreaKm2 * (greenPct / 100) * 100
-  const carbonOff = (addedHa * 9.2).toFixed(1)
+  const addedHa = Number((builtUpAreaKm2 * (greenPct / 100) * 100).toFixed(1))
+  const carbonOff = Number((addedHa * 9.2).toFixed(1))
   const energySavings = Math.min(
     28.0,
     (1 - Math.exp(-0.025 * greenPct)) * 13.0 + (1 - Math.exp(-0.020 * roofPct)) * 12.0 + waterPct * 0.12
@@ -131,9 +152,9 @@ export default function MitigationSimulator({
 
       <div className="sim-grid">
         <div>
-          <SliderRow label="🌳 Add Tree Canopy Cover" value={greenPct} setValue={setGreenPct} max={50} color="var(--ok)" />
-          <SliderRow label="🏠 High-Albedo Cool Roofs" value={roofPct} setValue={setRoofPct} max={80} color="var(--accent)" />
-          <SliderRow label="💧 Blue-Green / Permeable Surfaces" value={waterPct} setValue={setWaterPct} max={30} color="var(--cool2)" />
+          <SliderRow label="🌳 Add Tree Canopy Cover" value={greenPct} setValue={updateGreen} max={50} color="var(--ok)" />
+          <SliderRow label="🏠 High-Albedo Cool Roofs" value={roofPct} setValue={updateRoof} max={80} color="var(--accent)" />
+          <SliderRow label="💧 Blue-Green / Permeable Surfaces" value={waterPct} setValue={updateWater} max={30} color="var(--cool2)" />
 
           <div style={{
             background: 'var(--bg)', border: '1px solid var(--border)',
@@ -158,7 +179,7 @@ export default function MitigationSimulator({
             <div>
               <div style={{ fontSize: 10, color: 'var(--dim)' }}>CO₂ &amp; COOLING ENERGY</div>
               <div style={{ color: 'var(--text-bright)', fontSize: 13, fontWeight: 700 }}>
-                {Number(carbonOff).toLocaleString()} t/yr · -{energySavings}%
+                {carbonOff.toLocaleString()} t/yr · -{energySavings}%
               </div>
             </div>
           </div>
@@ -166,6 +187,17 @@ export default function MitigationSimulator({
           <button type="button" onClick={handleApply} disabled={loading} className="btn-heat no-print" style={{ width: '100%', marginTop: 14 }}>
             {loading ? 'SIMULATING...' : 'VALIDATE ON SERVER'}
           </button>
+
+          {result?.error && (
+            <div style={{
+              marginTop: 12, padding: 10,
+              background: 'rgba(239,68,68,0.10)',
+              border: '1px solid var(--danger)', borderRadius: 4,
+              fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--danger)',
+            }}>
+              ⚠️ Validation failed: {result.message}
+            </div>
+          )}
 
           {result && !result.error && (
             <div style={{

@@ -22,7 +22,7 @@ const SEASON_ICONS = {
 }
 
 const currentYear = new Date().getFullYear()
-const YEAR_OPTIONS = Array.from({ length: Math.max(6, currentYear - 2018) }, (_, i) => 2019 + i)
+const YEAR_OPTIONS = Array.from({ length: Math.max(1, currentYear - 2015 + 1) }, (_, i) => 2015 + i)
 
 export default function SeasonalComparison({ city }) {
   const [seasons, setSeasons] = useState([])
@@ -32,12 +32,12 @@ export default function SeasonalComparison({ city }) {
   const [year, setYear] = useState(Math.min(2024, currentYear))
 
   useEffect(() => {
-    let cancelled = false
+    const controller = new AbortController()
     const load = async () => {
       setLoading(true)
       setError(null)
-      const res = await getCitySeasonal(city, year)
-      if (cancelled) return
+      const res = await getCitySeasonal(city, year, { signal: controller.signal })
+      if (controller.signal.aborted || res.aborted) return
       if (res.error) {
         setError(res.message)
         setLoading(false)
@@ -48,17 +48,18 @@ export default function SeasonalComparison({ city }) {
       setLoading(false)
     }
     load()
-    return () => { cancelled = true }
+    return () => { controller.abort() }
   }, [city, year])
 
   const radarData = seasons.map(s => ({
     season: `${SEASON_ICONS[s.season] || '🌍'} ${s.season}`,
-    'Urban LST (°C)': s.lst ?? 0,
-    'Rural LST (°C)': s.rural_lst ?? 0,
-    'NDVI × 20': s.ndvi != null ? +(s.ndvi * 20).toFixed(2) : 0,
+    'Urban LST (°C)': s.lst ?? null,
+    'Rural LST (°C)': s.rural_lst ?? null,
+    'NDVI × 20': s.ndvi != null ? +(s.ndvi * 20).toFixed(2) : null,
   }))
 
   const valid = seasons.filter(s => s.lst != null)
+  const hasMissing = seasons.some(s => s.lst == null)
   const hottest = valid.length ? valid.reduce((a, b) => (a.lst > b.lst ? a : b), valid[0]) : null
   const coolest = valid.length ? valid.reduce((a, b) => (a.lst < b.lst ? a : b), valid[0]) : null
 
@@ -140,23 +141,31 @@ export default function SeasonalComparison({ city }) {
             })}
           </div>
 
-          <div style={{ height: 300 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <RadarChart data={radarData}>
-                <PolarGrid stroke="var(--border)" />
-                <PolarAngleAxis dataKey="season" tick={{ fill: 'var(--dim)', fontFamily: 'Share Tech Mono', fontSize: 11 }} />
-                <PolarRadiusAxis tick={{ fill: 'var(--dim)', fontFamily: 'Share Tech Mono', fontSize: 9 }} />
-                <Radar name="Urban LST (°C)" dataKey="Urban LST (°C)" stroke="#ef4444" fill="#ef4444" fillOpacity={0.25} />
-                <Radar name="Rural LST (°C)" dataKey="Rural LST (°C)" stroke="#38bdf8" fill="#38bdf8" fillOpacity={0.18} />
-                <Radar name="NDVI × 20" dataKey="NDVI × 20" stroke="#10b981" fill="#10b981" fillOpacity={0.18} />
-                <Tooltip contentStyle={{
-                  background: 'var(--card)', border: '1px solid var(--border)',
-                  fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--text-bright)', borderRadius: 6,
-                }} />
-                <Legend wrapperStyle={{ fontFamily: 'Share Tech Mono', fontSize: 11 }} />
-              </RadarChart>
-            </ResponsiveContainer>
-          </div>
+          {hasMissing && (
+            <div style={{ textAlign: 'center', fontFamily: 'Share Tech Mono', fontSize: 10, color: 'var(--dim)', marginBottom: 10 }}>
+              Note: Seasons marked N/A have not begun or lacked clear satellite scenes in {year}.
+            </div>
+          )}
+
+          {valid.length > 0 && (
+            <div style={{ height: 300 }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <RadarChart data={radarData}>
+                  <PolarGrid stroke="var(--border)" />
+                  <PolarAngleAxis dataKey="season" tick={{ fill: 'var(--dim)', fontFamily: 'Share Tech Mono', fontSize: 11 }} />
+                  <PolarRadiusAxis tick={{ fill: 'var(--dim)', fontFamily: 'Share Tech Mono', fontSize: 9 }} />
+                  <Radar name="Urban LST (°C)" dataKey="Urban LST (°C)" stroke="#ef4444" fill="#ef4444" fillOpacity={0.25} />
+                  <Radar name="Rural LST (°C)" dataKey="Rural LST (°C)" stroke="#38bdf8" fill="#38bdf8" fillOpacity={0.18} />
+                  <Radar name="NDVI × 20" dataKey="NDVI × 20" stroke="#10b981" fill="#10b981" fillOpacity={0.18} />
+                  <Tooltip contentStyle={{
+                    background: 'var(--card)', border: '1px solid var(--border)',
+                    fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--text-bright)', borderRadius: 6,
+                  }} />
+                  <Legend wrapperStyle={{ fontFamily: 'Share Tech Mono', fontSize: 11 }} />
+                </RadarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
 
           {hottest && coolest && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginTop: 16 }}>

@@ -1,7 +1,7 @@
 """Abstract protocol for Satellite EO providers."""
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Optional, Protocol
 
 
 class SatelliteProvider(Protocol):
@@ -16,5 +16,11 @@ class SatelliteProvider(Protocol):
     def get_seasonal_data(self, city_info: dict, year: int = 2024) -> dict:
         ...
 
-    def inspect_point(self, city_info: dict, lat: float, lng: float) -> dict:
+    def inspect_point(
+        self,
+        city_info: dict,
+        lat: float,
+        lng: float,
+        context: Optional[dict] = None,
+    ) -> dict:
         ...

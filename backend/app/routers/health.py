@@ -1,9 +1,10 @@
 """Health and readiness endpoint."""
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from app import __version__
 from app.cache import get_cache
 from app.config import get_settings
+from app.limiter import limiter
 from app.schemas import HealthResponse
 from app.services.satellite import get_gee_status
 
@@ -11,13 +12,17 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/api/health", response_model=HealthResponse)
-def health_check():
-    """Return service readiness, EO provider mode, Gemini configuration, and cache stats."""
+@limiter.exempt
+def health_check(request: Request):
+    """Return service readiness, EO provider mode, Gemini configuration, and sanitized cache stats."""
     settings = get_settings()
     gee = get_gee_status()
     status = "ok"
     if settings.data_mode == "gee" and not gee["gee_ready"]:
         status = "degraded"
+
+    cache_stats = dict(get_cache().stats())
+    cache_stats.pop("db_path", None)
 
     return {
         "status": status,
@@ -29,5 +34,5 @@ def health_check():
         "gee_error": gee["gee_error"],
         "gemini_configured": bool((settings.gemini_api_key or "").strip()),
         "gemini_model": settings.gemini_model,
-        "cache": get_cache().stats(),
+        "cache": cache_stats,
     }

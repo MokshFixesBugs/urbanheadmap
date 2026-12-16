@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CityInfo(BaseModel):
@@ -44,6 +44,7 @@ class DataProvenance(BaseModel):
     rural_reference_method: str
     city_area_km2: float
     built_up_area_km2: float
+    max_cloud_cover: Optional[int] = 35
     generated_at: str
 
 
@@ -120,6 +121,7 @@ class ScatterPoint(BaseModel):
 class ScatterRegression(BaseModel):
     pearson_r: float
     r_squared: float
+    slope: Optional[float] = None
     slope_per_0_1_ndvi: float
     intercept: float
     p_value: float
@@ -148,6 +150,8 @@ class TileVisMetadata(BaseModel):
     ndvi_max: float = 0.8
     albedo_min: float = 0.05
     albedo_max: float = 0.45
+    night_min: Optional[float] = None
+    night_max: Optional[float] = None
     before_period: str = "2015–2017"
     after_period: str = "2023–2025"
     baseline_lst: float
@@ -313,7 +317,16 @@ class SuggestionsPayload(BaseModel):
 
 class SuggestRequest(BaseModel):
     city: str = Field(..., min_length=1, max_length=160)
-    data: dict[str, Any]
+    data: Optional[dict[str, Any]] = None
+    force_refresh: bool = False
+
+    @field_validator("city")
+    @classmethod
+    def strip_non_empty_city(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("city must not be empty")
+        return clean
 
 
 class SuggestionsResponse(BaseModel):

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { MapContainer, TileLayer, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet'
 import { inspectPoint } from '../api/uhiService'
 
@@ -30,8 +30,9 @@ const LAYERS = [
   { id: 'vulnerability', label: 'Heat Risk',     key: 'vulnerability_tile_url' },
 ]
 
-function MapController({ target, center }) {
+function MapController({ target, lat, lng }) {
   const map = useMap()
+
   useEffect(() => {
     if (target) {
       map.flyTo([target.lat, target.lng], 14, { duration: 1.0 })
@@ -39,10 +40,10 @@ function MapController({ target, center }) {
   }, [target, map])
 
   useEffect(() => {
-    if (center?.[0] != null && center?.[1] != null) {
-      map.setView([center[0], center[1]], 11)
+    if (lat != null && lng != null) {
+      map.setView([lat, lng], 11)
     }
-  }, [center, map])
+  }, [lat, lng, map])
 
   return null
 }
@@ -62,6 +63,15 @@ export default function HeatMap({ city, lat, lng, tileUrls, tileVis, hotspots, a
   const [selectedIdx, setSelectedIdx] = useState(null)
   const [inspectLoading, setInspectLoading] = useState(false)
   const [inspected, setInspected] = useState(null)
+
+  const inspectSeqRef = useRef(0)
+  const inspectControllerRef = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      inspectControllerRef.current?.abort()
+    }
+  }, [])
 
   const sortedHotspots = [...(hotspots || [])].sort((a, b) =>
     sortBy === 'risk'
@@ -85,21 +95,34 @@ export default function HeatMap({ city, lat, lng, tileUrls, tileVis, hotspots, a
       const d = (al - h.lat) ** 2 + (ao - h.lng) ** 2
       if (d < bestDist) { bestDist = d; best = a }
     }
-    return bestDist < 0.01 ? best : null
+    return bestDist < 1e-5 ? best : null
   }
 
   const handleSelectHotspot = (idx) => {
+    inspectSeqRef.current += 1
+    inspectControllerRef.current?.abort()
+    setInspectLoading(false)
     setSelectedIdx(idx)
     setInspected(null)
   }
 
   const handleMapClick = async (latlng) => {
+    const seq = ++inspectSeqRef.current
+    inspectControllerRef.current?.abort()
+    const controller = new AbortController()
+    inspectControllerRef.current = controller
+
     setSelectedIdx(null)
     setInspectLoading(true)
     setInspected({ lat: latlng.lat, lng: latlng.lng })
-    const res = await inspectPoint(city, latlng.lat, latlng.lng)
+    const res = await inspectPoint(city, latlng.lat, latlng.lng, { signal: controller.signal })
+    if (seq !== inspectSeqRef.current || res.aborted) return
     setInspectLoading(false)
-    if (!res.error) setInspected(res)
+    if (res.error) {
+      setInspected({ lat: latlng.lat, lng: latlng.lng, error: res.message || 'Inspection failed' })
+    } else {
+      setInspected(res)
+    }
   }
 
   return (
@@ -178,22 +201,24 @@ export default function HeatMap({ city, lat, lng, tileUrls, tileVis, hotspots, a
       {/* Map */}
       <div style={{ height: 430, borderRadius: 4, overflow: 'hidden', border: '1px solid var(--border)' }}>
         <MapContainer
-          center={[lat || 19.07, lng || 72.87]}
+          center={[lat ?? 19.07, lng ?? 72.87]}
           zoom={11}
           style={{ height: '100%', width: '100%' }}
         >
-          <MapController target={selected} center={[lat, lng]} />
+          <MapController target={selected} lat={lat} lng={lng} />
           <MapClickCatcher onMapClick={handleMapClick} />
 
-          <TileLayer key={basemap} url={bm.url} attribution={bm.attribution} />
-          {bm.refUrl && <TileLayer key={`${basemap}-ref`} url={bm.refUrl} opacity={0.75} />}
+          <TileLayer key={basemap} url={bm.url} attribution={bm.attribution} zIndex={1} />
 
           {tileUrl && (
-            <TileLayer key={`${layer}-${tileUrl}`} url={tileUrl} opacity={opacity} />
+            <TileLayer key={`${layer}-${tileUrl}`} url={tileUrl} opacity={opacity} zIndex={10} />
+          )}
+
+          {bm.refUrl && (
+            <TileLayer key={`${basemap}-ref`} url={bm.refUrl} opacity={0.75} zIndex={20} />
           )}
 
           {sortedHotspots.map((h, i) => {
-            const adv = advisoryFor(h)
             const isSel = selectedIdx === i
             return (
               <CircleMarker
@@ -211,7 +236,7 @@ export default function HeatMap({ city, lat, lng, tileUrls, tileVis, hotspots, a
                 <Popup>
                   <div style={{ fontFamily: 'Share Tech Mono', fontSize: 11, padding: 4, minWidth: 175 }}>
                     <div style={{ color: 'var(--heat2)', marginBottom: 4, fontWeight: 700 }}>
-                      🔥 #{i + 1} · {adv?.location || h.location || h.zone}
+                      🔥 #{i + 1} · {h.location || h.zone}
                     </div>
                     <div>Zone: <span style={{ color: 'var(--accent)' }}>{h.zone}</span></div>
                     <div>LST: <span style={{ color: 'var(--danger)' }}>{h.lst}°C</span> ({h.lst_anomaly > 0 ? '+' : ''}{h.lst_anomaly}°C)</div>
@@ -345,8 +370,10 @@ function DynamicLegend({ layer, tileVis }) {
     right = '0.45 (Reflective)'
     colors = ['#1e1b4b', '#4338ca', '#38bdf8', '#f8fafc']
   } else if (layer === 'night') {
-    left = `${(lstMin - 11).toFixed(0)}°C Night`
-    right = `${(lstMax - 11).toFixed(0)}°C Night`
+    const nMin = tileVis?.night_min ?? (lstMin - 11)
+    const nMax = tileVis?.night_max ?? (lstMax - 11)
+    left = `${Number(nMin).toFixed(0)}°C Night`
+    right = `${Number(nMax).toFixed(0)}°C Night`
     colors = ['#0f172a', '#1d4ed8', '#f97316', '#ef4444']
   } else if (layer === 'vulnerability') {
     left = 'Low Risk (10)'
@@ -370,7 +397,7 @@ function HotspotDetail({ h, rank, adv }) {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
         <span style={{ fontFamily: 'Orbitron', fontSize: 13, color: 'var(--heat2)' }}>
-          🔥 #{rank} · {adv?.location || h.location || h.zone}
+          🔥 #{rank} · {h.location || h.zone}
         </span>
         <span style={{
           fontFamily: 'Share Tech Mono', fontSize: 12, color: 'var(--danger)',
@@ -415,6 +442,18 @@ function PixelInspector({ data, loading }) {
     return (
       <div style={{ textAlign: 'center', padding: '36px 12px', fontFamily: 'Share Tech Mono', fontSize: 12, color: 'var(--accent)' }}>
         ⟳ Sampling 30 m pixel at {data.lat?.toFixed(4)}, {data.lng?.toFixed(4)}...
+      </div>
+    )
+  }
+
+  if (data.error) {
+    return (
+      <div style={{
+        padding: 16, background: 'rgba(239,68,68,0.10)',
+        border: '1px solid var(--danger)', borderRadius: 4,
+        fontFamily: 'Share Tech Mono', fontSize: 12, color: 'var(--danger)',
+      }}>
+        ⚠️ Pixel inspection failed at {data.lat?.toFixed(4)}, {data.lng?.toFixed(4)}: {data.error}
       </div>
     )
   }

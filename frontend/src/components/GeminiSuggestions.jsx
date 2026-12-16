@@ -73,6 +73,12 @@ export default function GeminiSuggestions({ suggestions, source, model, loading,
           {s.hotspot_advisories?.map((h, i) => {
             const risk = (h.risk || 'MODERATE').toUpperCase()
             const c = RISK_COLOR[risk] || RISK_COLOR.MODERATE
+            const latStr = h.latitude != null && Number.isFinite(Number(h.latitude))
+              ? Number(h.latitude).toFixed(4)
+              : '—'
+            const lngStr = h.longitude != null && Number.isFinite(Number(h.longitude))
+              ? Number(h.longitude).toFixed(4)
+              : '—'
             return (
               <div key={i} style={{ border: '1px solid var(--border)', borderRadius: 6, overflow: 'hidden', background: 'var(--card)' }}>
                 <div style={{
@@ -84,14 +90,14 @@ export default function GeminiSuggestions({ suggestions, source, model, loading,
                       🔥 {h.location || h.zone || 'Hotspot'}
                     </div>
                     <div style={{ fontFamily: 'Share Tech Mono', fontSize: 10, opacity: 0.9, marginTop: 2 }}>
-                      Zone: {h.zone} · {Number(h.latitude).toFixed(4)}, {Number(h.longitude).toFixed(4)}
+                      Zone: {h.zone || 'Mixed'} · {latStr}, {lngStr}
                     </div>
                   </div>
                   <span style={{
                     fontFamily: 'Share Tech Mono', fontSize: 11, fontWeight: 700,
                     padding: '3px 10px', borderRadius: 12, background: 'rgba(0,0,0,0.28)',
                   }}>
-                    {h.temperature} · {risk}
+                    {h.temperature || '—'} · {risk}
                   </span>
                 </div>
 

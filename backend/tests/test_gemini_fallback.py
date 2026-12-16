@@ -1,5 +1,8 @@
-"""Tests for Gemini AI advisory structured schema & deterministic rule-based fallback."""
-from app.services.gemini_service import build_rule_based_advisory, get_cooling_advisory
+"""Tests for Gemini AI advisory structured schema, fallback chain, and rule-based fallback."""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from app.services.gemini_service import _sanitize_advisory_data, build_rule_based_advisory
 
 
 def test_gemini_falls_back_gracefully_without_key(client, monkeypatch):
@@ -46,3 +49,93 @@ def test_rule_based_advisory_handles_oasis_effect():
     )
     assert "Urban Cool Island" in adv["summary"]
     assert len(adv["general_recommendations"]) >= 3
+
+
+def test_suggest_without_data_uses_server_telemetry_and_rejects_blank_city(client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    from app.config import get_settings
+    get_settings.cache_clear()
+
+    assert client.post("/api/suggest", json={"city": "   "}).status_code == 422
+
+    mock_city = {
+        "city": "Mumbai, India",
+        "display_name": "Mumbai, India",
+        "lat": 19.0760,
+        "lng": 72.8777,
+        "bbox": [18.88, 72.77, 19.27, 72.99],
+        "city_area_km2": 996.4,
+        "country_code": "IN",
+    }
+    with (
+        patch("app.routers.analysis.get_city_bbox", return_value=mock_city),
+        patch("app.routers.analysis.fetch_weather", new=AsyncMock(return_value={"available": False})),
+        patch("app.services.satellite.fallback_provider.reverse_geocode", return_value="Core"),
+        patch("app.services.satellite.fallback_provider.reverse_geocode_with_meta", return_value=("Core", False)),
+    ):
+        res = client.post("/api/suggest", json={"city": "Mumbai"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["source"] == "rule_based_fallback"
+    assert len(body["suggestions"]["general_recommendations"]) >= 3
+
+
+def test_sanitize_advisory_data_clamps_malformed_fields():
+    clean = _sanitize_advisory_data(
+        {
+            "lat": float("nan"),
+            "lng": "not-a-float",
+            "uhi_intensity": 4.2,
+            "hotspots": [
+                {
+                    "location": "Core\n\tSector",
+                    "lat": 19.04,
+                    "lng": 72.85,
+                    "zone": "CBD",
+                    "lst": float("inf"),
+                }
+            ],
+            "zone_stats": {"CBD": {"lst": 42.1, "ndvi": 0.1, "albedo": 0.14}},
+        }
+    )
+    assert clean["lat"] == 0.0
+    assert clean["lng"] == 0.0
+    assert clean["uhi_intensity"] == 4.2
+    assert clean["hotspots"][0]["location"] == "Core Sector"
+    assert clean["hotspots"][0]["lst"] is None
+
+
+def test_gemini_falls_back_to_flash_lite_on_primary_error(client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-primary-test")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+    from app.config import get_settings
+    get_settings.cache_clear()
+
+    valid_json = (
+        '{"summary":"Cooling plan",'
+        '"hotspot_advisories":[{"location":"BKC","latitude":19.06,"longitude":72.86,'
+        '"zone":"CBD","temperature":"43.2°C","risk":"HIGH",'
+        '"reason":"Low albedo asphalt","immediate_actions":["Open cooling centers"],'
+        '"infrastructure":["Cool roofs"],"policy":["Shade mandate"]}],'
+        '"general_recommendations":["Increase tree canopy"]}'
+    )
+
+    def _generate_content(*, model, contents, config):
+        if model == "gemini-primary-test":
+            raise RuntimeError("primary quota exhausted")
+        return SimpleNamespace(parsed=None, text=valid_json)
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = _generate_content
+
+    with patch("google.genai.Client", return_value=mock_client):
+        res = client.post(
+            "/api/suggest",
+            json={"city": "Mumbai", "force_refresh": True, "data": {"uhi_intensity": 3.5, "hotspots": []}},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["source"] == "gemini_ai"
+    assert body["model"] == "gemini-3.5-flash-lite"
+    assert body["suggestions"]["summary"] == "Cooling plan"

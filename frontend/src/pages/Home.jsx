@@ -3,6 +3,7 @@ import { motion as Motion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
 import SearchBar from '../components/SearchBar'
 import { getHealth } from '../api/uhiService'
+import { clearSearchHistory, getSearchHistory } from '../utils/storage'
 
 const features = [
   {
@@ -29,9 +30,7 @@ const fadeUp = {
 
 export default function Home() {
   const navigate = useNavigate()
-  const [history, setHistory] = useState(() =>
-    JSON.parse(localStorage.getItem('uhiHistory') || '[]')
-  )
+  const [history, setHistory] = useState(() => getSearchHistory())
   const [health, setHealth] = useState(null)
 
   useEffect(() => {
@@ -43,8 +42,7 @@ export default function Home() {
   }, [])
 
   const clearHistory = () => {
-    localStorage.removeItem('uhiHistory')
-    setHistory([])
+    setHistory(clearSearchHistory())
   }
 
   return (
@@ -52,7 +50,7 @@ export default function Home() {
       minHeight: '100vh', display: 'flex',
       flexDirection: 'column', alignItems: 'center',
       justifyContent: 'center', padding: '40px 20px',
-      position: 'relative', overflow: 'hidden',
+      position: 'relative', overflowX: 'hidden',
     }}>
       <div style={{
         position: 'absolute', top: '18%', left: '10%',
@@ -71,7 +69,7 @@ export default function Home() {
         variants={{ show: { transition: { staggerChildren: 0.12 } } }}
         initial="hidden"
         animate="show"
-        style={{ textAlign: 'center', maxWidth: 720, zIndex: 1 }}
+        style={{ textAlign: 'center', maxWidth: 720, position: 'relative', zIndex: 20 }}
       >
         <Motion.div variants={fadeUp} style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginBottom: 24 }}>
           <span style={{
@@ -159,7 +157,7 @@ export default function Home() {
         style={{
           display: 'grid',
           gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-          gap: 20, maxWidth: 860, width: '100%', marginTop: 52, zIndex: 1,
+          gap: 20, maxWidth: 860, width: '100%', marginTop: 52, position: 'relative', zIndex: 1,
         }}
       >
         {features.map(f => (

@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { MapContainer, TileLayer } from 'react-leaflet'
 
 const DARK_BASE = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'
@@ -8,6 +8,8 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
   const containerRef = useRef(null)
   const dragging = useRef(false)
 
+  const mapLat = lat ?? 19.07
+  const mapLng = lng ?? 72.87
   const beforeUrl = tileUrls?.before_tile_url
   const afterUrl = tileUrls?.after_tile_url || tileUrls?.lst_tile_url
   const beforePeriod = tileVis?.before_period || '2015–2017'
@@ -19,8 +21,29 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
   const updatePct = (clientX) => {
     if (!containerRef.current) return
     const rect = containerRef.current.getBoundingClientRect()
+    if (!rect.width) return
     const pct = ((clientX - rect.left) / rect.width) * 100
     setSliderPos(Math.min(Math.max(pct, 5), 95))
+  }
+
+  useEffect(() => {
+    const stopDrag = () => { dragging.current = false }
+    window.addEventListener('mouseup', stopDrag)
+    window.addEventListener('touchend', stopDrag)
+    return () => {
+      window.removeEventListener('mouseup', stopDrag)
+      window.removeEventListener('touchend', stopDrag)
+    }
+  }, [])
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      setSliderPos(p => Math.max(5, p - 2))
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      setSliderPos(p => Math.min(95, p + 2))
+    }
   }
 
   return (
@@ -42,11 +65,18 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
       </div>
 
       <div style={{ fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--dim)', marginBottom: 14 }}>
-        Drag the vertical divider to compare {cityName} baseline ({beforePeriod}) and current ({afterPeriod}) Landsat LST on an identical color stretch
+        Drag the vertical divider (or use ←/→ keys) to compare {cityName} baseline ({beforePeriod}) and current ({afterPeriod}) Landsat LST on an identical color stretch
       </div>
 
       <div
         ref={containerRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={`Thermal comparison slider between ${beforePeriod} and ${afterPeriod}`}
+        aria-valuemin={5}
+        aria-valuemax={95}
+        aria-valuenow={Math.round(sliderPos)}
+        onKeyDown={handleKeyDown}
         onMouseDown={(e) => { dragging.current = true; updatePct(e.clientX) }}
         onMouseMove={(e) => { if (dragging.current) updatePct(e.clientX) }}
         onMouseUp={() => { dragging.current = false }}
@@ -57,12 +87,14 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
         style={{
           position: 'relative', height: 320, borderRadius: 6, overflow: 'hidden',
           border: '1px solid var(--border)', cursor: 'ew-resize', userSelect: 'none',
+          touchAction: 'none', outline: 'none',
         }}
       >
         {/* Left/Base layer: Baseline 2015–2017 */}
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
           <MapContainer
-            center={[lat || 19.07, lng || 72.87]}
+            key={`before-${mapLat}-${mapLng}`}
+            center={[mapLat, mapLng]}
             zoom={11}
             zoomControl={false}
             dragging={false}
@@ -71,8 +103,8 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
             attributionControl={false}
             style={{ height: '100%', width: '100%' }}
           >
-            <TileLayer url={DARK_BASE} />
-            {beforeUrl && <TileLayer url={beforeUrl} opacity={0.78} />}
+            <TileLayer url={DARK_BASE} zIndex={1} />
+            {beforeUrl && <TileLayer key={beforeUrl} url={beforeUrl} opacity={0.78} zIndex={10} />}
           </MapContainer>
         </div>
 
@@ -82,7 +114,8 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
           clipPath: `inset(0 0 0 ${sliderPos}%)`,
         }}>
           <MapContainer
-            center={[lat || 19.07, lng || 72.87]}
+            key={`after-${mapLat}-${mapLng}`}
+            center={[mapLat, mapLng]}
             zoom={11}
             zoomControl={false}
             dragging={false}
@@ -91,8 +124,8 @@ export default function BeforeAfterSlider({ cityName, lat, lng, tileUrls, tileVi
             attributionControl={false}
             style={{ height: '100%', width: '100%' }}
           >
-            <TileLayer url={DARK_BASE} />
-            {afterUrl && <TileLayer url={afterUrl} opacity={0.78} />}
+            <TileLayer url={DARK_BASE} zIndex={1} />
+            {afterUrl && <TileLayer key={afterUrl} url={afterUrl} opacity={0.78} zIndex={10} />}
           </MapContainer>
         </div>
 

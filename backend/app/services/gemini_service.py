@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+import math
+import re
+from typing import Any, Optional
 
 from google import genai
 from google.genai import types
@@ -22,16 +24,114 @@ day/night SUHI, surface albedo, vegetation NDVI, ambient weather, and population
 - Provide concrete, concise immediate actions (<12 words), medium/long-term infrastructure upgrades, and zoning/policy measures.
 - Keep recommendations scientifically grounded and directly tied to the supplied metrics."""
 
+_CONTROL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+
+def _clean_text(val: Any, max_len: int, default: str = "") -> str:
+    if val is None or isinstance(val, (dict, list)):
+        return default
+    cleaned = _CONTROL_CHARS_RE.sub(" ", str(val)).strip()
+    if not cleaned:
+        return default
+    return cleaned[:max_len]
+
+
+def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return num
+
+
+def _sanitize_advisory_data(data: Optional[dict]) -> dict:
+    """Coerce untrusted or partial telemetry into bounded, finite, injection-safe structures."""
+    raw = data if isinstance(data, dict) else {}
+    diurnal = raw.get("diurnal") if isinstance(raw.get("diurnal"), dict) else {}
+    weather = raw.get("weather") if isinstance(raw.get("weather"), dict) else {}
+    pop = raw.get("population_exposure") if isinstance(raw.get("population_exposure"), dict) else {}
+
+    raw_zones = raw.get("zone_stats") if isinstance(raw.get("zone_stats"), dict) else {}
+    zone_stats: dict[str, dict[str, Optional[float]]] = {}
+    for idx, (z_key, z_val) in enumerate(raw_zones.items()):
+        if idx >= 8:
+            break
+        if not isinstance(z_val, dict):
+            continue
+        z_name = _clean_text(z_key, 48)
+        if not z_name:
+            continue
+        zone_stats[z_name] = {
+            "lst": _safe_float(z_val.get("lst")),
+            "ndvi": _safe_float(z_val.get("ndvi")),
+            "albedo": _safe_float(z_val.get("albedo")),
+        }
+
+    raw_hotspots = raw.get("hotspots") if isinstance(raw.get("hotspots"), list) else []
+    hotspots: list[dict[str, Any]] = []
+    default_lat = _safe_float(raw.get("lat"), 0.0) or 0.0
+    default_lng = _safe_float(raw.get("lng"), 0.0) or 0.0
+    for item in raw_hotspots:
+        if len(hotspots) >= 6:
+            break
+        if not isinstance(item, dict):
+            continue
+        zone = _clean_text(item.get("zone"), 48, "Mixed")
+        location = _clean_text(item.get("location"), 120, zone)
+        hotspots.append(
+            {
+                "location": location,
+                "lat": _safe_float(item.get("lat"), default_lat),
+                "lng": _safe_float(item.get("lng"), default_lng),
+                "zone": zone,
+                "lst": _safe_float(item.get("lst")),
+                "ndvi": _safe_float(item.get("ndvi")),
+                "albedo": _safe_float(item.get("albedo")),
+                "pop_density": _safe_float(item.get("pop_density")),
+                "reason": _clean_text(item.get("reason"), 240, ""),
+            }
+        )
+
+    return {
+        "lat": default_lat,
+        "lng": default_lng,
+        "uhi_intensity": _safe_float(raw.get("uhi_intensity")),
+        "urban_lst": _safe_float(raw.get("urban_lst")),
+        "rural_lst": _safe_float(raw.get("rural_lst")),
+        "peak_lst": _safe_float(raw.get("peak_lst")),
+        "p90_lst": _safe_float(raw.get("p90_lst")),
+        "avg_ndvi": _safe_float(raw.get("avg_ndvi")),
+        "avg_albedo": _safe_float(raw.get("avg_albedo")),
+        "diurnal": {
+            "night_uhi_intensity": _safe_float(diurnal.get("night_uhi_intensity")),
+        },
+        "weather": {
+            "air_temp_c": _safe_float(weather.get("air_temp_c")),
+            "heat_index_c": _safe_float(weather.get("heat_index_c")),
+            "relative_humidity_pct": _safe_float(weather.get("relative_humidity_pct")),
+        },
+        "population_exposure": {
+            "exposed_extreme_pop": _safe_float(pop.get("exposed_extreme_pop")),
+            "exposed_pct": _safe_float(pop.get("exposed_pct")),
+        },
+        "zone_stats": zone_stats,
+        "hotspots": hotspots,
+    }
+
 
 def _build_prompt(city_name: str, data: dict) -> str:
     diurnal = data.get("diurnal") or {}
     weather = data.get("weather") or {}
     pop = data.get("population_exposure") or {}
-    hotspots = (data.get("hotspots") or [])[:6]
+    hotspots = data.get("hotspots") or []
     zone_stats = data.get("zone_stats") or {}
 
     lines = [
-        f"City: {city_name}",
+        f"City: {_clean_text(city_name, 160)}",
         f"Daytime SUHI Intensity: {data.get('uhi_intensity')} C (Urban={data.get('urban_lst')} C, Rural={data.get('rural_lst')} C)",
         f"Nighttime SUHI Intensity: {diurnal.get('night_uhi_intensity')} C",
         f"Peak LST: {data.get('peak_lst')} C | P90 LST: {data.get('p90_lst')} C",
@@ -46,10 +146,12 @@ def _build_prompt(city_name: str, data: dict) -> str:
     lines.append("")
     lines.append("Priority Hotspots (copy exact location, latitude, longitude, zone):")
     for h in hotspots:
+        lat_v = float(h["lat"]) if h.get("lat") is not None else 0.0
+        lng_v = float(h["lng"]) if h.get("lng") is not None else 0.0
         lines.append(
-            f'  location="{h.get("location") or h.get("zone")}", '
-            f'lat={float(h.get("lat", 0)):.4f}, lng={float(h.get("lng", 0)):.4f}, '
-            f'zone="{h.get("zone", "Mixed")}", LST={h.get("lst")}C, '
+            f'  location="{h["location"]}", '
+            f'lat={lat_v:.4f}, lng={lng_v:.4f}, '
+            f'zone="{h["zone"]}", LST={h.get("lst")}C, '
             f'NDVI={h.get("ndvi")}, Albedo={h.get("albedo")}, PopDensity={h.get("pop_density")}/km2'
         )
     return "\n".join(lines)
@@ -67,41 +169,46 @@ def _risk_for_lst(lst: float) -> str:
 
 def build_rule_based_advisory(city_name: str, data: dict) -> dict:
     """Deterministic climate-science fallback advisory when Gemini is unconfigured or unavailable."""
-    uhi = float(data.get("uhi_intensity") or 0.0)
-    peak = float(data.get("peak_lst") or 38.0)
-    ndvi = float(data.get("avg_ndvi") or 0.2)
-    albedo = float(data.get("avg_albedo") or 0.16)
+    safe = _sanitize_advisory_data(data)
+    uhi = safe["uhi_intensity"] if safe["uhi_intensity"] is not None else 0.0
+    peak = safe["peak_lst"] if safe["peak_lst"] is not None else 38.0
+    ndvi = safe["avg_ndvi"] if safe["avg_ndvi"] is not None else 0.2
+    albedo = safe["avg_albedo"] if safe["avg_albedo"] is not None else 0.16
+    clean_city = _clean_text(city_name, 160, "Target City")
 
     if uhi < 0:
         summary = (
-            f"{city_name} exhibits a net daytime Urban Cool Island ({uhi:+.2f}°C) relative to arid surroundings, "
+            f"{clean_city} exhibits a net daytime Urban Cool Island ({uhi:+.2f}°C) relative to arid surroundings, "
             f"though localized impervious cores reach {peak:.1f}°C and warrant targeted shade and cool-roof upgrades."
         )
     elif uhi > 5.0:
         summary = (
-            f"{city_name} faces severe urban heat stress (+{uhi:.2f}°C SUHI, peak {peak:.1f}°C) driven by "
+            f"{clean_city} faces severe urban heat stress (+{uhi:.2f}°C SUHI, peak {peak:.1f}°C) driven by "
             f"low vegetation cover (NDVI {ndvi:.2f}) and heat-retaining surfaces (albedo {albedo:.2f})."
         )
     else:
         summary = (
-            f"{city_name} shows moderate surface warming ({uhi:+.2f}°C SUHI, peak {peak:.1f}°C); expanding "
+            f"{clean_city} shows moderate surface warming ({uhi:+.2f}°C SUHI, peak {peak:.1f}°C); expanding "
             f"street tree canopy and high-SRI roofs in top hotspots can yield rapid localized relief."
         )
 
     advisories = []
-    for h in (data.get("hotspots") or [])[:5]:
-        lst_val = float(h.get("lst") or peak)
-        zone = str(h.get("zone") or "Mixed")
-        loc = str(h.get("location") or f"{zone} Sector")
+    for h in safe["hotspots"][:5]:
+        lst_val = h["lst"] if h.get("lst") is not None else peak
+        zone = h["zone"] or "Mixed"
+        loc = h["location"] or f"{zone} Sector"
+        lat_val = h["lat"] if h.get("lat") is not None else safe["lat"]
+        lng_val = h["lng"] if h.get("lng") is not None else safe["lng"]
+        reason = h["reason"] or f"Dense {zone} impervious fabric with low albedo absorbs peak solar radiation."
         advisories.append(
             {
                 "location": loc,
-                "latitude": round(float(h.get("lat", data.get("lat", 0.0))), 5),
-                "longitude": round(float(h.get("lng", data.get("lng", 0.0))), 5),
+                "latitude": round(float(lat_val), 5),
+                "longitude": round(float(lng_val), 5),
                 "zone": zone,
                 "temperature": f"{lst_val:.1f}°C",
                 "risk": _risk_for_lst(lst_val),
-                "reason": str(h.get("reason") or f"Dense {zone} impervious fabric with low albedo absorbs peak solar radiation."),
+                "reason": reason,
                 "immediate_actions": [
                     "Activate shaded hydration and cooling stations during 11:00–16:00 peak.",
                     "Shift outdoor municipal labor and heavy transit schedules earlier.",
@@ -133,36 +240,51 @@ def build_rule_based_advisory(city_name: str, data: dict) -> dict:
     return validated.model_dump()
 
 
-def get_cooling_advisory(city_name: str, data: dict) -> dict:
+def get_cooling_advisory(
+    city_name: str,
+    data: Optional[dict] = None,
+    *,
+    trusted_server_data: bool = False,
+    force_refresh: bool = False,
+) -> dict:
     """Generate structured cooling advisory via google-genai SDK with safe fallback."""
     settings = get_settings()
     cache = get_cache()
-    hotspot_sig = [
-        (round(float(h.get("lat", 0)), 3), round(float(h.get("lng", 0)), 3), h.get("lst"))
-        for h in (data.get("hotspots") or [])[:5]
-    ]
-    key = make_key("advisory", city_name.strip().lower(), data.get("uhi_intensity"), hotspot_sig)
-    cached = cache.get("advisory", key)
-    if cached is not None:
-        return cached
+    clean_city = _clean_text(city_name, 160, "Target City")
+    sanitized = _sanitize_advisory_data(data)
 
     api_key = (settings.gemini_api_key or "").strip()
+    mode_tag = "gemini_ai" if api_key else "rule_based_fallback"
+    namespace = "advisory" if trusted_server_data else "advisory_custom"
+    key = make_key(
+        "advisory_v2",
+        clean_city.lower(),
+        mode_tag,
+        settings.gemini_model,
+        sanitized,
+    )
+
+    if not force_refresh:
+        cached = cache.get(namespace, key)
+        if cached is not None:
+            return cached
+
     if not api_key:
         result = {
-            "city": city_name,
+            "city": clean_city,
             "source": "rule_based_fallback",
             "model": None,
-            "suggestions": build_rule_based_advisory(city_name, data),
+            "suggestions": build_rule_based_advisory(clean_city, sanitized),
         }
-        cache.set("advisory", key, result, settings.advisory_ttl_s)
+        cache.set(namespace, key, result, settings.advisory_ttl_s)
         return result
 
-    prompt = f"{_SYSTEM_INSTRUCTIONS}\n\n--- CITY TELEMETRY ---\n{_build_prompt(city_name, data)}"
+    prompt = f"--- CITY TELEMETRY ---\n{_build_prompt(clean_city, sanitized)}"
     models_to_try = [settings.gemini_model]
-    if "gemini-2.5-flash" not in models_to_try:
-        models_to_try.append("gemini-2.5-flash")
+    if settings.gemini_fallback_model and settings.gemini_fallback_model not in models_to_try:
+        models_to_try.append(settings.gemini_fallback_model)
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=35_000))
     last_err: Optional[Exception] = None
 
     for model_name in models_to_try:
@@ -171,10 +293,12 @@ def get_cooling_advisory(city_name: str, data: dict) -> dict:
                 model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
+                    system_instruction=_SYSTEM_INSTRUCTIONS,
                     temperature=0.25,
                     max_output_tokens=4096,
                     response_mime_type="application/json",
                     response_schema=SuggestionsPayload,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 ),
             )
             if response.parsed is not None:
@@ -189,22 +313,22 @@ def get_cooling_advisory(city_name: str, data: dict) -> dict:
                 raise RuntimeError("Empty Gemini response")
 
             result = {
-                "city": city_name,
+                "city": clean_city,
                 "source": "gemini_ai",
                 "model": model_name,
                 "suggestions": parsed_dict,
             }
-            cache.set("advisory", key, result, settings.advisory_ttl_s)
+            cache.set(namespace, key, result, settings.advisory_ttl_s)
             return result
         except Exception as exc:
             last_err = exc
             logger.warning("Gemini model %s failed (%s); trying next/fallback", model_name, exc)
 
+    # Do NOT cache transient runtime Gemini errors so subsequent calls recover cleanly.
     logger.warning("All Gemini models failed (%s); returning deterministic rule-based advisory", last_err)
-    result = {
-        "city": city_name,
+    return {
+        "city": clean_city,
         "source": "rule_based_fallback",
         "model": None,
-        "suggestions": build_rule_based_advisory(city_name, data),
+        "suggestions": build_rule_based_advisory(clean_city, sanitized),
     }
-    return result

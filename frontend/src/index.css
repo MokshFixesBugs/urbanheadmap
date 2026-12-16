@@ -173,9 +173,20 @@ code, .mono { font-family: 'Share Tech Mono', monospace; }
 
 /* ── Print / Save PDF mode ── */
 @media print {
+  :root {
+    --bg: #ffffff;
+    --panel: #f8fafc;
+    --card: #ffffff;
+    --surface-2: #e2e8f0;
+    --border: #cbd5e1;
+    --border-subtle: #e2e8f0;
+    --text: #1e293b;
+    --text-bright: #0f172a;
+    --dim: #475569;
+  }
   body {
     background: #ffffff !important;
-    color: #111827 !important;
+    color: #0f172a !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }

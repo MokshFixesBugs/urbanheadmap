@@ -1,4 +1,4 @@
-"""FastAPI application factory with structured logging, rate limiting, and clean error handlers."""
+"""FastAPI application factory with structured ASGI logging, rate limiting, and clean error handlers."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -8,18 +8,19 @@ import time
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
-from slowapi.util import get_remote_address
 
 from app import __version__
 from app.cache import get_cache
 from app.config import get_settings
+from app.limiter import sync_limiter_config
 from app.routers import advisory, analysis, export, geocode, health, mitigation
+from app.services.weather import close_weather_clients
 
 
 def _configure_logging() -> logging.Logger:
@@ -32,20 +33,62 @@ def _configure_logging() -> logging.Logger:
 logger = _configure_logging()
 
 
+class StructuredLoggingMiddleware:
+    """Pure ASGI middleware that attaches X-Request-ID and streams SSE without buffering."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_id = uuid.uuid4().hex[:10]
+        start = time.perf_counter()
+        status_code = 500
+        method = scope.get("method", "GET")
+        path = scope.get("path", "/")
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers = list(message.get("headers") or [])
+                headers.append((b"x-request-id", req_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            dur_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            logger.info(
+                json.dumps(
+                    {
+                        "request_id": req_id,
+                        "method": method,
+                        "path": path,
+                        "status": status_code,
+                        "duration_ms": dur_ms,
+                    }
+                )
+            )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     removed = get_cache().prune_expired()
     logger.info(json.dumps({"event": "startup", "version": __version__, "pruned_cache_entries": removed}))
-    yield
+    try:
+        yield
+    finally:
+        await close_weather_clients()
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    limiter = Limiter(
-        key_func=get_remote_address,
-        default_limits=["120/minute"] if settings.rate_limit_enabled else [],
-        enabled=settings.rate_limit_enabled,
-    )
+    limiter = sync_limiter_config(settings.rate_limit_enabled)
 
     app = FastAPI(
         title="Urban Heat Island (UHI) Intelligence API",
@@ -57,35 +100,19 @@ def create_app() -> FastAPI:
     )
     app.state.limiter = limiter
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origin_list(),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # Starlette executes middlewares in LIFO order: last added is outermost.
     if settings.rate_limit_enabled:
         app.add_middleware(SlowAPIMiddleware)
 
-    @app.middleware("http")
-    async def structured_log_middleware(request: Request, call_next):
-        req_id = uuid.uuid4().hex[:10]
-        start = time.perf_counter()
-        response = await call_next(request)
-        dur_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        response.headers["X-Request-ID"] = req_id
-        logger.info(
-            json.dumps(
-                {
-                    "request_id": req_id,
-                    "method": request.method,
-                    "path": request.url.path,
-                    "status": response.status_code,
-                    "duration_ms": dur_ms,
-                }
-            )
-        )
-        return response
+    app.add_middleware(StructuredLoggingMiddleware)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+    )
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_request: Request, exc: HTTPException):
@@ -95,7 +122,7 @@ def create_app() -> FastAPI:
     async def validation_exception_handler(_request: Request, exc: RequestValidationError):
         return JSONResponse(
             status_code=422,
-            content={"error": "Invalid request parameters", "details": exc.errors()},
+            content={"error": "Invalid request parameters", "details": jsonable_encoder(exc.errors())},
         )
 
     @app.exception_handler(RateLimitExceeded)

@@ -30,32 +30,44 @@ const CustomTooltip = ({ active, payload }) => {
 }
 
 export default function ZoneChart({ zoneStats }) {
-  const data = Object.entries(zoneStats || {}).map(([zone, v]) => ({
-    zone, lst: v.lst, ndvi: v.ndvi, albedo: v.albedo, area_pct: v.area_pct,
-  }))
+  const data = Object.entries(zoneStats || {})
+    .filter(([, v]) => v && Number.isFinite(Number(v.lst)))
+    .map(([zone, v]) => ({
+      zone,
+      lst: Number(v.lst),
+      ndvi: v.ndvi,
+      albedo: v.albedo,
+      area_pct: v.area_pct,
+    }))
 
   return (
     <div className="panel" style={{ padding: 22, marginBottom: 24 }}>
       <div style={{ fontFamily: 'Orbitron', fontSize: 13, color: 'var(--accent)', letterSpacing: 1.5, marginBottom: 16 }}>
         🌡️ STRUCTURAL ZONE TEMPERATURE
       </div>
-      <ResponsiveContainer width="100%" height={275}>
-        <BarChart data={data} margin={{ top: 10, right: 20, left: 0, bottom: 5 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-          <XAxis dataKey="zone" tick={{ fill: 'var(--dim)', fontSize: 11, fontFamily: 'Share Tech Mono' }} />
-          <YAxis
-            domain={['auto', 'auto']}
-            tick={{ fill: 'var(--dim)', fontSize: 11, fontFamily: 'Share Tech Mono' }}
-            label={{ value: '°C', fill: 'var(--dim)', position: 'insideLeft' }}
-          />
-          <Tooltip content={<CustomTooltip />} />
-          <Bar dataKey="lst" radius={[3, 3, 0, 0]}>
-            {data.map((d) => (
-              <Cell key={d.zone} fill={getBarColor(d.lst)} />
-            ))}
-          </Bar>
-        </BarChart>
-      </ResponsiveContainer>
+      {data.length === 0 ? (
+        <div style={{ height: 275, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'Share Tech Mono', fontSize: 12, color: 'var(--dim)' }}>
+          No structural zone data available.
+        </div>
+      ) : (
+        <ResponsiveContainer width="100%" height={275}>
+          <BarChart data={data} margin={{ top: 10, right: 20, left: 0, bottom: 5 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+            <XAxis dataKey="zone" tick={{ fill: 'var(--dim)', fontSize: 11, fontFamily: 'Share Tech Mono' }} />
+            <YAxis
+              domain={['auto', 'auto']}
+              tick={{ fill: 'var(--dim)', fontSize: 11, fontFamily: 'Share Tech Mono' }}
+              label={{ value: '°C', fill: 'var(--dim)', position: 'insideLeft' }}
+            />
+            <Tooltip content={<CustomTooltip />} />
+            <Bar dataKey="lst" radius={[3, 3, 0, 0]}>
+              {data.map((d) => (
+                <Cell key={d.zone} fill={getBarColor(d.lst)} />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      )}
     </div>
   )
 }

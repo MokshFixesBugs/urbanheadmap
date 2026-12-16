@@ -1,4 +1,4 @@
-import { useEffect, useState, Suspense, lazy, useCallback } from 'react'
+import { useEffect, useState, Suspense, lazy, useCallback, useRef } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import { analyzeCityStream, getCityTrend, getGeminiSuggestions } from '../api/uhiService'
 import Loader from '../components/Loader'
@@ -12,40 +12,60 @@ import NDVIScatter from '../components/NDVIScatter'
 import LandCoverPie from '../components/LandCoverPie'
 import MitigationCards from '../components/MitigationCards'
 import MitigationSimulator from '../components/MitigationSimulator'
-import BeforeAfterSlider from '../components/BeforeAfterSlider'
 import CityComparison from '../components/CityComparison'
 import GeminiSuggestions from '../components/GeminiSuggestions'
 import PDFExportButton from '../components/PDFExportButton'
 import SeasonalComparison from '../components/SeasonalComparison'
 import { buildAndCopyShareLink } from '../utils/shareLink'
+import { addSearchHistory, getSearchHistory } from '../utils/storage'
 
 const HeatMap = lazy(() => import('../components/HeatMap'))
+const BeforeAfterSlider = lazy(() => import('../components/BeforeAfterSlider'))
 
 export default function Results() {
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const city = searchParams.get('city') || ''
+  const city = (searchParams.get('city') || '').trim()
+
+  useEffect(() => {
+    if (!city) {
+      navigate('/', { replace: true })
+    }
+  }, [city, navigate])
+
+  if (!city) return null
+  return <ResultsDashboard key={city} city={city} />
+}
+
+function ResultsDashboard({ city }) {
+  const navigate = useNavigate()
 
   const [data, setData] = useState(null)
   const [trendMeta, setTrendMeta] = useState(null)
+  const [trendLoading, setTrendLoading] = useState(true)
+  const [trendError, setTrendError] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [progress, setProgress] = useState({ percent: 15, message: 'Initializing telemetry...' })
+  const [progress, setProgress] = useState({ percent: 12, message: `Connecting to Earth-Observation pipeline for ${city}...` })
   const [error, setError] = useState(null)
   const [showCompare, setShowCompare] = useState(false)
-  const [linkCopied, setLinkCopied] = useState(false)
+  const [shareState, setShareState] = useState('idle') // 'idle' | 'copied' | 'failed'
 
   const [suggestions, setSuggestions] = useState(null)
   const [advisoryMeta, setAdvisoryMeta] = useState({ source: null, model: null })
   const [sugLoading, setSugLoading] = useState(false)
   const [sugError, setSugError] = useState(null)
+  const [history, setHistory] = useState(() => getSearchHistory())
 
-  const history = JSON.parse(localStorage.getItem('uhiHistory') || '[]')
+  const activeControllerRef = useRef(null)
+  const sugControllerRef = useRef(null)
+  const copyTimerRef = useRef(null)
 
-  const fetchSuggestions = useCallback(async (payload, cityName) => {
-    if (!payload) return
+  const fetchSuggestions = useCallback(async (targetCity, forceRefresh = false, { payload = null, signal } = {}) => {
+    if (!targetCity) return
     setSugLoading(true)
     setSugError(null)
-    const res = await getGeminiSuggestions(cityName, payload)
+    const res = await getGeminiSuggestions(targetCity, payload, forceRefresh, { signal })
+    if (res.aborted || signal?.aborted) return
     setSugLoading(false)
     if (res.error) {
       setSugError(res.message)
@@ -55,62 +75,83 @@ export default function Results() {
     setAdvisoryMeta({ source: res.source, model: res.model })
   }, [])
 
-  const runLoadDashboard = useCallback(async (targetCity, cancelledRef) => {
-    const [mainRes, trendRes] = await Promise.all([
-      analyzeCityStream(targetCity, (p) => {
-        if (!cancelledRef?.current) {
+  const runLoadDashboard = useCallback(async (targetCity, signal) => {
+    // Decouple trend fetch from main <Loader> so dashboard renders immediately after analysis
+    const trendPromise = getCityTrend(targetCity, { signal }).then((trendRes) => {
+      if (signal.aborted || trendRes?.aborted) return
+      setTrendLoading(false)
+      if (trendRes?.error) {
+        setTrendError(trendRes.message)
+        setTrendMeta(null)
+      } else {
+        setTrendError(null)
+        setTrendMeta(trendRes)
+      }
+    })
+
+    const mainRes = await analyzeCityStream(
+      targetCity,
+      (p) => {
+        if (!signal.aborted) {
           setProgress({ percent: p.percent || 50, message: p.message || 'Processing...' })
         }
-      }),
-      getCityTrend(targetCity),
-    ])
+      },
+      { signal }
+    )
 
-    if (cancelledRef?.current) return
+    if (signal.aborted || mainRes?.aborted) return
     if (mainRes.error) {
       setError(mainRes.message)
       setLoading(false)
       return
     }
 
+    setHistory(addSearchHistory(targetCity))
     setData(mainRes)
-    setTrendMeta(trendRes && !trendRes.error ? trendRes : null)
     setLoading(false)
-    fetchSuggestions(mainRes, targetCity)
+    fetchSuggestions(targetCity, false, { signal })
+    await trendPromise
   }, [fetchSuggestions])
 
   const retryLoad = () => {
+    activeControllerRef.current?.abort()
+    sugControllerRef.current?.abort()
+    const controller = new AbortController()
+    activeControllerRef.current = controller
     setLoading(true)
     setError(null)
     setSuggestions(null)
+    setTrendLoading(true)
+    setTrendError(null)
     setProgress({ percent: 12, message: `Connecting to Earth-Observation pipeline for ${city}...` })
-    runLoadDashboard(city, { current: false })
+    runLoadDashboard(city, controller.signal)
   }
 
   useEffect(() => {
-    if (!city) {
-      navigate('/')
-      return
-    }
-    const cancelledRef = { current: false }
-    const timer = setTimeout(() => {
-      setLoading(true)
-      setError(null)
-      setSuggestions(null)
-      setProgress({ percent: 12, message: `Connecting to Earth-Observation pipeline for ${city}...` })
-      runLoadDashboard(city, cancelledRef)
-    }, 0)
+    const controller = new AbortController()
+    activeControllerRef.current = controller
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    runLoadDashboard(city, controller.signal)
+
     return () => {
-      cancelledRef.current = true
-      clearTimeout(timer)
+      controller.abort()
+      sugControllerRef.current?.abort()
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     }
-  }, [city, navigate, runLoadDashboard])
+  }, [city, runLoadDashboard])
+
+  const handleRegenerateSuggestions = () => {
+    sugControllerRef.current?.abort()
+    const controller = new AbortController()
+    sugControllerRef.current = controller
+    fetchSuggestions(city, true, { signal: controller.signal })
+  }
 
   const handleShare = async () => {
     const { copied } = await buildAndCopyShareLink(city)
-    if (copied) {
-      setLinkCopied(true)
-      setTimeout(() => setLinkCopied(false), 2500)
-    }
+    setShareState(copied ? 'copied' : 'failed')
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => setShareState('idle'), 2500)
   }
 
   if (loading) return <Loader percent={progress.percent} message={progress.message} city={city} />
@@ -160,7 +201,7 @@ export default function Results() {
 
         <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <button type="button" onClick={handleShare} className="btn-accent" style={{ padding: '8px 12px', fontSize: 10 }}>
-            {linkCopied ? '✅ COPIED' : '🔗 SHARE'}
+            {shareState === 'copied' ? '✅ COPIED' : shareState === 'failed' ? '⚠️ COPY FAILED' : '🔗 SHARE'}
           </button>
           <PDFExportButton city={city} />
         </div>
@@ -237,13 +278,18 @@ export default function Results() {
         model={advisoryMeta.model}
         loading={sugLoading}
         error={sugError}
-        onGenerate={() => fetchSuggestions(data, city)}
+        onGenerate={handleRegenerateSuggestions}
       />
 
       {/* Zones + Multi-Year Trend */}
       <div className="two-col-grid">
         <ZoneChart zoneStats={data.zone_stats} />
-        <TrendChart trend={trendMeta?.trend || []} trendMeta={trendMeta} />
+        <TrendChart
+          trend={trendMeta?.trend || []}
+          trendMeta={trendMeta}
+          loading={trendLoading}
+          error={trendError}
+        />
       </div>
 
       {/* OLS Scatter + WorldCover Land Cover */}
@@ -256,19 +302,28 @@ export default function Results() {
       <SeasonalComparison city={city} />
 
       {/* Real Dual-Layer Thermal Swipe */}
-      <BeforeAfterSlider
-        cityName={city}
-        lat={data.lat}
-        lng={data.lng}
-        tileUrls={data.tile_urls}
-        tileVis={data.tile_vis}
-      />
+      <Suspense fallback={
+        <div className="panel" style={{
+          height: 360, display: 'flex', alignItems: 'center', justifyContent: 'center',
+          fontFamily: 'Share Tech Mono', color: 'var(--dim)', marginBottom: 24,
+        }}>
+          Loading multi-decade thermal swipe...
+        </div>
+      }>
+        <BeforeAfterSlider
+          cityName={city}
+          lat={data.lat}
+          lng={data.lng}
+          tileUrls={data.tile_urls}
+          tileVis={data.tile_vis}
+        />
+      </Suspense>
 
       {/* Physics-Calibrated Mitigation Simulator */}
       <MitigationSimulator
         cityName={city}
         baseUHI={data.uhi_intensity}
-        builtUpAreaKm2={data.provenance?.built_up_area_km2 || 120}
+        builtUpAreaKm2={data.provenance?.built_up_area_km2 ?? 120}
         avgNdvi={data.avg_ndvi}
         humidityPct={data.weather?.relative_humidity_pct ?? 55}
       />

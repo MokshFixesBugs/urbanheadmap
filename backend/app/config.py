@@ -21,13 +21,16 @@ class Settings(BaseSettings):
     data_mode: Literal["auto", "gee", "fallback"] = "auto"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash"
+    gemini_fallback_model: str = "gemini-3.5-flash-lite"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     cache_db_path: str = "data/uhi_cache.db"
+    cache_max_entries: int = 5_000
     log_level: str = "INFO"
     rate_limit_enabled: bool = True
 
     # Cache TTLs (seconds)
     satellite_ttl_s: int = 86_400      # 24 hours
+    gee_tile_ttl_s: int = 1_800        # 30 minutes for ephemeral GEE getMapId URLs
     trend_ttl_s: int = 604_800         # 7 days
     seasonal_ttl_s: int = 604_800      # 7 days
     weather_ttl_s: int = 1_800         # 30 minutes

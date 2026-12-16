@@ -23,3 +23,17 @@ def test_cache_set_get_and_expiry(tmp_path: Path):
 
     assert store.get("satellite", exp_key) is None
     assert store.prune_expired() == 0  # already deleted on read
+
+
+def test_cache_evicts_oldest_when_max_entries_exceeded(tmp_path: Path):
+    store = CacheStore(tmp_path / "evict.db", max_entries=3)
+    for idx in range(5):
+        store.set("ns", make_key("k", idx), {"idx": idx}, ttl_seconds=60)
+        time.sleep(0.005)
+
+    stats = store.stats()
+    assert stats["entries"] <= 3
+    # Oldest entries (0, 1) were evicted; newest entries remain
+    assert store.get("ns", make_key("k", 0)) is None
+    assert store.get("ns", make_key("k", 4)) == {"idx": 4}
+    assert store.prune_expired() == 0

@@ -58,6 +58,13 @@ _ZONE_ID_TO_NAME = {
 }
 
 
+def reset_initialized_gee_project() -> None:
+    """Clear cached Earth Engine initialized project so runtime key updates take effect."""
+    global _initialized_project
+    with _gee_lock:
+        _initialized_project = None
+
+
 def initialize_gee(project_id: str) -> None:
     """Thread-safe Earth Engine initialization against a configured Cloud Project."""
     global _initialized_project

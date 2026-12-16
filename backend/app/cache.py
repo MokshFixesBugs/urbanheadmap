@@ -135,6 +135,20 @@ class CacheStore:
             finally:
                 conn.close()
 
+    def clear_namespace(self, namespace: str) -> int:
+        """Delete all cached entries within a namespace and return removed count."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM cache_entries WHERE namespace = ?",
+                    (namespace,),
+                )
+                conn.commit()
+                return cur.rowcount or 0
+            finally:
+                conn.close()
+
     def prune_expired(self) -> int:
         """Delete all expired entries and return removed count."""
         now = time.time()

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { motion as Motion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
+import ApiKeysSection from '../components/ApiKeysSection'
 import SearchBar from '../components/SearchBar'
 import { getHealth } from '../api/uhiService'
 import { clearSearchHistory, getSearchHistory } from '../utils/storage'
@@ -32,6 +33,12 @@ export default function Home() {
   const navigate = useNavigate()
   const [history, setHistory] = useState(() => getSearchHistory())
   const [health, setHealth] = useState(null)
+
+  const refreshHealth = useCallback(() => {
+    return getHealth().then(res => {
+      if (!res.error) setHealth(res)
+    })
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -81,15 +88,37 @@ export default function Home() {
             ◉ URBAN HEAT INTELLIGENCE v2.0
           </span>
           {health && (
-            <span style={{
-              fontFamily: 'Share Tech Mono', fontSize: 11,
-              color: health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)',
-              border: `1px solid ${health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)'}`,
-              padding: '4px 12px', borderRadius: 20,
-            }}>
-              {health.data_mode === 'live_gee' ? '● GEE LIVE' : '◐ FALLBACK DEMO MODE'}
-            </span>
+            <>
+              <span style={{
+                fontFamily: 'Share Tech Mono', fontSize: 11,
+                color: health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)',
+                border: `1px solid ${health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)'}`,
+                padding: '4px 12px', borderRadius: 20,
+              }}>
+                {health.data_mode === 'live_gee' ? '● GEE LIVE' : '◐ FALLBACK DEMO MODE'}
+              </span>
+              <span style={{
+                fontFamily: 'Share Tech Mono', fontSize: 11,
+                color: health.gemini_configured ? 'var(--ok)' : 'var(--dim)',
+                border: `1px solid ${health.gemini_configured ? 'var(--ok)' : 'var(--border)'}`,
+                padding: '4px 12px', borderRadius: 20,
+              }}>
+                {health.gemini_configured ? '● GEMINI AI READY' : '○ GEMINI RULE FALLBACK'}
+              </span>
+            </>
           )}
+          <a
+            href="#api-keys"
+            style={{
+              fontFamily: 'Share Tech Mono', fontSize: 11,
+              color: 'var(--accent)',
+              border: '1px solid var(--border)',
+              padding: '4px 12px', borderRadius: 20,
+              textDecoration: 'none',
+            }}
+          >
+            🔑 API KEYS
+          </a>
         </Motion.div>
 
         <Motion.h1 variants={fadeUp} style={{
@@ -175,6 +204,8 @@ export default function Home() {
           </Motion.div>
         ))}
       </Motion.div>
+
+      <ApiKeysSection onKeysUpdated={refreshHealth} />
     </div>
   )
 }

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class CityInfo(BaseModel):
@@ -333,6 +333,7 @@ class SuggestionsResponse(BaseModel):
     city: str
     source: Literal["gemini_ai", "rule_based_fallback"]
     model: Optional[str] = None
+    key_slot: Optional[Literal["primary", "fallback"]] = None
     suggestions: SuggestionsPayload
 
 
@@ -343,7 +344,92 @@ class HealthResponse(BaseModel):
     configured_mode: str
     gee_configured: bool
     gee_ready: bool
+    gee_fallback_configured: bool = False
+    gee_active_slot: Optional[Literal["primary", "fallback"]] = None
     gee_error: Optional[str] = None
     gemini_configured: bool
+    gemini_fallback_configured: bool = False
     gemini_model: str
     cache: dict[str, Any]
+
+
+class ApiKeySlotStatus(BaseModel):
+    id: str
+    env_var: str
+    service: str
+    role: str
+    label: str
+    description: str
+    required: bool
+    secret: bool
+    configured: bool
+    masked_preview: Optional[str] = None
+    value: Optional[str] = None
+    source: Literal["env_file", "environment", "unset"]
+    used_by: list[str]
+    docs_url: Optional[str] = None
+
+
+class KeylessServiceInfo(BaseModel):
+    id: str
+    name: str
+    provider: str
+    purpose: str
+    requires_key: Literal[False] = False
+
+
+class ServiceReadinessSummary(BaseModel):
+    gemini_configured: bool
+    gemini_primary_configured: bool
+    gemini_fallback_configured: bool
+    gemini_active_slot: Optional[Literal["primary", "fallback"]] = None
+    gemini_model: str
+    gemini_fallback_model: str
+    gee_configured: bool
+    gee_primary_configured: bool
+    gee_fallback_configured: bool
+    gee_ready: bool
+    gee_data_mode: Literal["live_gee", "fallback_demo"]
+    gee_active_slot: Optional[Literal["primary", "fallback"]] = None
+    gee_error: Optional[str] = None
+
+
+class ApiKeysStatusResponse(BaseModel):
+    writable: bool
+    write_block_reason: Optional[str] = None
+    requires_admin_token: bool
+    env_file_present: bool
+    recommended_gemini_models: list[str]
+    keys: list[ApiKeySlotStatus]
+    keyless_services: list[KeylessServiceInfo]
+    summary: ServiceReadinessSummary
+
+
+class UpdateApiKeysRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gemini_api_key: Optional[str] = None
+    gemini_fallback_api_key: Optional[str] = None
+    gemini_model: Optional[str] = None
+    gemini_fallback_model: Optional[str] = None
+    gee_project: Optional[str] = None
+    gee_fallback_project: Optional[str] = None
+
+
+class UpdateApiKeysResponse(BaseModel):
+    updated_keys: list[str]
+    persisted_to_env: bool
+    message: str
+    status: ApiKeysStatusResponse
+
+
+class KeyVerifySlotResult(BaseModel):
+    id: str
+    env_var: str
+    status: Literal["valid", "invalid", "unconfigured"]
+    message: str
+
+
+class VerifyApiKeysResponse(BaseModel):
+    results: list[KeyVerifySlotResult]
+    summary: ServiceReadinessSummary

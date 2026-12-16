@@ -12,6 +12,7 @@ const handleError = (err) => {
   return {
     error: true,
     aborted,
+    status: err?.response?.status,
     message: aborted ? 'Request cancelled' : err?.response?.data?.error || err?.message || 'Network error',
   }
 }
@@ -19,6 +20,38 @@ const handleError = (err) => {
 export const getHealth = async (opts = {}) => {
   try {
     return (await api.get('/health', { signal: opts.signal })).data
+  } catch (e) {
+    return handleError(e)
+  }
+}
+
+export const getApiKeysStatus = async (opts = {}) => {
+  try {
+    return (await api.get('/keys', { signal: opts.signal })).data
+  } catch (e) {
+    return handleError(e)
+  }
+}
+
+export const updateApiKeys = async (payload, { adminToken = '', signal } = {}) => {
+  try {
+    const headers = { 'X-UHI-Requested-With': 'fetch' }
+    if (adminToken && adminToken.trim()) {
+      headers['X-Admin-Token'] = adminToken.trim()
+    }
+    return (await api.put('/keys', payload, { headers, signal })).data
+  } catch (e) {
+    return handleError(e)
+  }
+}
+
+export const verifyApiKeys = async ({ adminToken = '', signal } = {}) => {
+  try {
+    const headers = { 'X-UHI-Requested-With': 'fetch' }
+    if (adminToken && adminToken.trim()) {
+      headers['X-Admin-Token'] = adminToken.trim()
+    }
+    return (await api.post('/keys/verify', {}, { headers, signal })).data
   } catch (e) {
     return handleError(e)
   }

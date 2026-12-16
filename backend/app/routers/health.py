@@ -31,8 +31,11 @@ def health_check(request: Request):
         "configured_mode": settings.data_mode,
         "gee_configured": gee["gee_configured"],
         "gee_ready": gee["gee_ready"],
+        "gee_fallback_configured": bool((settings.gee_fallback_project or "").strip()),
+        "gee_active_slot": gee.get("gee_active_slot"),
         "gee_error": gee["gee_error"],
-        "gemini_configured": bool((settings.gemini_api_key or "").strip()),
+        "gemini_configured": bool(settings.gemini_api_keys()),
+        "gemini_fallback_configured": bool((settings.gemini_fallback_api_key or "").strip()),
         "gemini_model": settings.gemini_model,
         "cache": cache_stats,
     }

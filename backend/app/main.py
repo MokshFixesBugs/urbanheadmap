@@ -19,7 +19,8 @@ from app import __version__
 from app.cache import get_cache
 from app.config import get_settings
 from app.limiter import sync_limiter_config
-from app.routers import advisory, analysis, export, geocode, health, mitigation
+from app.routers import advisory, analysis, export, geocode, health, keys, mitigation
+from app.services.security import redact_secrets, scrub_validation_errors
 from app.services.weather import close_weather_clients
 
 
@@ -55,7 +56,17 @@ class StructuredLoggingMiddleware:
             if message["type"] == "http.response.start":
                 status_code = message["status"]
                 headers = list(message.get("headers") or [])
+                existing = {k.lower() for k, _ in headers}
                 headers.append((b"x-request-id", req_id.encode("ascii")))
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing:
+                    headers.append((b"x-frame-options", b"SAMEORIGIN"))
+                if b"referrer-policy" not in existing:
+                    headers.append((b"referrer-policy", b"strict-origin-when-cross-origin"))
+                if path.startswith("/api/keys") and b"cache-control" not in existing:
+                    headers.append((b"cache-control", b"no-store, no-cache, must-revalidate"))
+                    headers.append((b"pragma", b"no-cache"))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -110,7 +121,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list(),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["*"],
         expose_headers=["Content-Disposition"],
     )
@@ -120,10 +131,14 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
 
     @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        scrubbed = scrub_validation_errors(
+            jsonable_encoder(exc.errors()),
+            scrub_all=request.url.path.startswith("/api/keys"),
+        )
         return JSONResponse(
             status_code=422,
-            content={"error": "Invalid request parameters", "details": jsonable_encoder(exc.errors())},
+            content={"error": "Invalid request parameters", "details": scrubbed},
         )
 
     @app.exception_handler(RateLimitExceeded)
@@ -132,10 +147,11 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_request: Request, exc: Exception):
-        logger.exception("Unhandled server error: %s", exc)
+        logger.exception("Unhandled server error: %s", redact_secrets(exc))
         return JSONResponse(status_code=500, content={"error": "Internal server error. Check server logs for details."})
 
     app.include_router(health.router)
+    app.include_router(keys.router)
     app.include_router(geocode.router)
     app.include_router(analysis.router)
     app.include_router(mitigation.router)

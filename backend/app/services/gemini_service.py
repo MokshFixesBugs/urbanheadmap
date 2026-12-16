@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 from typing import Any, Optional
 
 from google import genai
@@ -12,6 +13,7 @@ from google.genai import types
 from app.cache import get_cache, make_key
 from app.config import get_settings
 from app.schemas import SuggestionsPayload
+from app.services.security import redact_secrets
 
 logger = logging.getLogger("uhi.gemini")
 
@@ -26,15 +28,71 @@ day/night SUHI, surface albedo, vegetation NDVI, ambient weather, and population
 - Write in plain, direct technical prose; avoid generic clichés, promotional hype, emojis, or filler transitions."""
 
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
-_KEY_PARAM_RE = re.compile(r"([?&](?:api_?key|key)=)[^&\s'\"]+", re.IGNORECASE)
+_AUTH_ERROR_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "invalid api key",
+    "unauthenticated",
+    "permission_denied",
+    "permission denied",
+    "401",
+    "403",
+)
+
+_gemini_state_lock = threading.Lock()
+_last_key_slot: Optional[str] = None
+_last_model: Optional[str] = None
+_last_error: Optional[str] = None
 
 
 def _redact_secret(message: Any, api_key: str = "") -> str:
     """Scrub API keys from exception text before logging."""
-    text = str(message)
-    if api_key:
-        text = text.replace(api_key, "[REDACTED]")
-    return _KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
+    return redact_secrets(message, api_key)
+
+
+def _is_auth_key_error(exc: Exception) -> bool:
+    """Detect invalid/revoked/unauthorized API key errors that warrant immediate key failover."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _AUTH_ERROR_MARKERS)
+
+
+def reset_gemini_runtime_status() -> None:
+    """Clear runtime Gemini key-slot tracking (on key updates or tests)."""
+    global _last_key_slot, _last_model, _last_error
+    with _gemini_state_lock:
+        _last_key_slot = None
+        _last_model = None
+        _last_error = None
+
+
+def get_gemini_runtime_status() -> dict[str, Optional[str]]:
+    """Return last active Gemini key slot and sanitized error status."""
+    with _gemini_state_lock:
+        return {
+            "active_slot": _last_key_slot,
+            "last_model": _last_model,
+            "last_error": _last_error,
+        }
+
+
+def verify_gemini_key(api_key: str, model_name: str) -> tuple[bool, str]:
+    """Validate a Gemini API key via lightweight model metadata lookup (zero token cost)."""
+    clean_key = (api_key or "").strip()
+    clean_model = (model_name or "").strip() or "gemini-3.5-flash"
+    if not clean_key:
+        return False, "API key is not configured."
+
+    try:
+        client = genai.Client(api_key=clean_key, http_options=types.HttpOptions(timeout=12_000))
+        client.models.get(model=clean_model)
+        return True, f"Verified ({clean_model} reachable)"
+    except Exception as exc:
+        if _is_auth_key_error(exc):
+            return False, "Authentication failed: API key was rejected by Gemini."
+        safe_msg = redact_secrets(exc, clean_key)
+        if len(safe_msg) > 140:
+            safe_msg = safe_msg[:137] + "..."
+        return False, f"Verification failed: {safe_msg}"
 
 
 def _clean_text(val: Any, max_len: int, default: str = "") -> str:
@@ -329,20 +387,23 @@ def get_cooling_advisory(
     trusted_server_data: bool = False,
     force_refresh: bool = False,
 ) -> dict:
-    """Generate structured cooling advisory via google-genai SDK with safe fallback."""
+    """Generate structured cooling advisory via google-genai SDK with primary->fallback key & rule fallback."""
+    global _last_key_slot, _last_model, _last_error
     settings = get_settings()
     cache = get_cache()
     clean_city = _clean_text(city_name, 160, "Target City")
     sanitized = _sanitize_advisory_data(data)
 
-    api_key = (settings.gemini_api_key or "").strip()
-    mode_tag = "gemini_ai" if api_key else "rule_based_fallback"
+    key_candidates = settings.gemini_api_keys()
+    secret_values = [k for _, k in key_candidates]
+    mode_tag = "gemini_ai" if key_candidates else "rule_based_fallback"
     namespace = "advisory" if trusted_server_data else "advisory_custom"
     key = make_key(
-        "advisory_v2",
+        "advisory_v3",
         clean_city.lower(),
         mode_tag,
         settings.gemini_model,
+        settings.gemini_fallback_model,
         sanitized,
     )
 
@@ -351,11 +412,12 @@ def get_cooling_advisory(
         if cached is not None:
             return cached
 
-    if not api_key:
+    if not key_candidates:
         result = {
             "city": clean_city,
             "source": "rule_based_fallback",
             "model": None,
+            "key_slot": None,
             "suggestions": build_rule_based_advisory(clean_city, sanitized),
         }
         cache.set(namespace, key, result, settings.advisory_ttl_s)
@@ -366,58 +428,73 @@ def get_cooling_advisory(
     if settings.gemini_fallback_model and settings.gemini_fallback_model not in models_to_try:
         models_to_try.append(settings.gemini_fallback_model)
 
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=35_000))
     last_err: Optional[Exception] = None
 
-    for model_name in models_to_try:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=_SYSTEM_INSTRUCTIONS,
-                    temperature=0.25,
-                    max_output_tokens=4096,
-                    response_mime_type="application/json",
-                    response_schema=SuggestionsPayload,
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                ),
-            )
-            if response.parsed is not None:
-                parsed_dict = (
-                    response.parsed.model_dump()
-                    if isinstance(response.parsed, SuggestionsPayload)
-                    else SuggestionsPayload.model_validate(response.parsed).model_dump()
+    for key_slot, api_key in key_candidates:
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=35_000))
+        for model_name in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=_SYSTEM_INSTRUCTIONS,
+                        temperature=0.25,
+                        max_output_tokens=4096,
+                        response_mime_type="application/json",
+                        response_schema=SuggestionsPayload,
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    ),
                 )
-            elif response.text:
-                parsed_dict = SuggestionsPayload.model_validate_json(response.text).model_dump()
-            else:
-                raise RuntimeError("Empty Gemini response")
+                if response.parsed is not None:
+                    parsed_dict = (
+                        response.parsed.model_dump()
+                        if isinstance(response.parsed, SuggestionsPayload)
+                        else SuggestionsPayload.model_validate(response.parsed).model_dump()
+                    )
+                elif response.text:
+                    parsed_dict = SuggestionsPayload.model_validate_json(response.text).model_dump()
+                else:
+                    raise RuntimeError("Empty Gemini response")
 
-            result = {
-                "city": clean_city,
-                "source": "gemini_ai",
-                "model": model_name,
-                "suggestions": parsed_dict,
-            }
-            cache.set(namespace, key, result, settings.advisory_ttl_s)
-            return result
-        except Exception as exc:
-            last_err = exc
-            logger.warning(
-                "Gemini model %s failed (%s); trying next/fallback",
-                model_name,
-                _redact_secret(exc, api_key),
-            )
+                with _gemini_state_lock:
+                    _last_key_slot = key_slot
+                    _last_model = model_name
+                    _last_error = None
+
+                result = {
+                    "city": clean_city,
+                    "source": "gemini_ai",
+                    "model": model_name,
+                    "key_slot": key_slot,
+                    "suggestions": parsed_dict,
+                }
+                cache.set(namespace, key, result, settings.advisory_ttl_s)
+                return result
+            except Exception as exc:
+                last_err = exc
+                redacted = redact_secrets(exc, *secret_values)
+                logger.warning(
+                    "Gemini key_slot=%s model=%s failed (%s); trying next fallback",
+                    key_slot,
+                    model_name,
+                    redacted,
+                )
+                if _is_auth_key_error(exc):
+                    break
 
     # Do NOT cache transient runtime Gemini errors so subsequent calls recover cleanly.
+    redacted_last = redact_secrets(last_err, *secret_values)
+    with _gemini_state_lock:
+        _last_error = redacted_last
     logger.warning(
-        "All Gemini models failed (%s); returning deterministic rule-based advisory",
-        _redact_secret(last_err, api_key),
+        "All Gemini keys/models failed (%s); returning deterministic rule-based advisory",
+        redacted_last,
     )
     return {
         "city": clean_city,
         "source": "rule_based_fallback",
         "model": None,
+        "key_slot": None,
         "suggestions": build_rule_based_advisory(clean_city, sanitized),
     }

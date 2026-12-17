@@ -11,10 +11,14 @@ frontend/.env.*
 !frontend/.env.example
 
 # Python
+venv/
 backend/venv/
+__pycache__/
 backend/__pycache__/
 **/__pycache__/
 backend/*.pyc
+backend/.pytest_cache/
+backend/data/*.db*
 *.egg-info/
 
 # GEE & cloud credentials (NEVER commit these)
@@ -27,10 +31,15 @@ backend/*.json
 *.pem
 *.key
 
-# Node
+# Node / Frontend
 backend/node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/coverage/
+frontend/.vitest/
+
+# Launcher runtime PIDs / logs
+.run/
 
 # OS
 .DS_Store

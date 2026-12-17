@@ -1,75 +1,81 @@
-import { motion } from 'framer-motion'
+import { motion as Motion } from 'framer-motion'
 
-export default function SeverityBanner({ intensity }) {
-  let bg, icon, label, textColor
+export default function SeverityBanner({ intensity = 0 }) {
+  let bg, icon, label, textColor, subtitle
 
-  if (intensity > 5) {
-    bg = 'linear-gradient(90deg, #3a0000, #1a0000)'
+  if (intensity < 0) {
+    bg = 'linear-gradient(90deg, #072936, #041922)'
+    icon = '🏜️'
+    label = 'URBAN COOL ISLAND (OASIS EFFECT)'
+    textColor = 'var(--cool2)'
+    subtitle = 'Irrigated urban vegetation is cooler than surrounding arid/bare rural terrain during daytime'
+  } else if (intensity > 5) {
+    bg = 'linear-gradient(90deg, #3a0d08, #1a0604)'
     icon = '⚠️'
     label = 'CRITICAL UHI DETECTED'
-    textColor = 'var(--heat1)'
+    textColor = 'var(--danger)'
+    subtitle = 'Severe urban-rural thermal differential detected against elevation-matched rural reference'
   } else if (intensity >= 3) {
-    bg = 'linear-gradient(90deg, #2a1500, #1a0e00)'
+    bg = 'linear-gradient(90deg, #2d1806, #190e04)'
     icon = '⚡'
     label = 'MODERATE UHI DETECTED'
     textColor = 'var(--heat2)'
+    subtitle = 'Elevated urban-rural surface differential detected against elevation-matched rural reference'
   } else {
-    bg = 'linear-gradient(90deg, #001a0e, #000f08)'
+    bg = 'linear-gradient(90deg, #06281c, #041610)'
     icon = '✅'
     label = 'LOW UHI INTENSITY'
-    textColor = 'var(--cool2)'
+    textColor = 'var(--ok)'
+    subtitle = 'Mild surface temperature differential relative to elevation-matched rural reference'
   }
 
   return (
-    <motion.div
-      initial={{ y: -60, opacity: 0 }}
-      animate={{ y: 0,   opacity: 1 }}
-      transition={{ duration: 0.5, ease: 'easeOut' }}
+    <Motion.div
+      initial={{ y: -24, opacity: 0 }}
+      animate={{ y: 0, opacity: 1 }}
+      transition={{ duration: 0.4, ease: 'easeOut' }}
       style={{
         background: bg,
         border: `1px solid ${textColor}`,
-        borderRadius: 4,
-        padding: '16px 32px',
+        borderRadius: 6,
+        padding: '16px 24px',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        marginBottom: 24,
-        boxShadow: `0 0 30px ${textColor}22`,
+        flexWrap: 'wrap',
+        gap: 16,
+        marginBottom: 20,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
         <span style={{ fontSize: 28 }}>{icon}</span>
         <div>
           <div style={{
-            fontFamily: 'Orbitron', fontSize: 18, fontWeight: 700,
-            color: textColor, letterSpacing: 3,
+            fontFamily: 'Orbitron', fontSize: 16, fontWeight: 700,
+            color: textColor, letterSpacing: 2,
           }}>
             {label}
           </div>
           <div style={{
-            fontFamily: 'Share Tech Mono', fontSize: 12,
+            fontFamily: 'Share Tech Mono', fontSize: 11,
             color: 'var(--dim)', marginTop: 4,
           }}>
-            Urban Heat Island Intensity detected via Landsat 8 satellite analysis
+            {subtitle}
           </div>
         </div>
       </div>
 
       <div style={{ textAlign: 'right' }}>
         <div style={{
-          fontFamily: 'Orbitron', fontSize: 36, fontWeight: 900,
+          fontFamily: 'Orbitron', fontSize: 32, fontWeight: 900,
           color: textColor,
-          textShadow: `0 0 20px ${textColor}`,
         }}>
-          {intensity > 0 ? '+' : ''}{intensity}°C
+          {intensity > 0 ? '+' : ''}{Number(intensity).toFixed(2)}°C
         </div>
-        <div style={{
-          fontFamily: 'Share Tech Mono', fontSize: 11,
-          color: 'var(--dim)',
-        }}>
-          UHI INTENSITY
+        <div style={{ fontFamily: 'Share Tech Mono', fontSize: 10, color: 'var(--dim)' }}>
+          DAYTIME SUHI Δ
         </div>
       </div>
-    </motion.div>
+    </Motion.div>
   )
 }

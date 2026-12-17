@@ -1,78 +1,140 @@
-import { useState } from 'react'
-import jsPDF from 'jspdf'
-import html2canvas from 'html2canvas'
+import { useEffect, useRef, useState } from 'react'
+import { downloadPdfReport, getExportUrl } from '../api/uhiService'
 
 /**
- * Captures the entire results page and exports as a PDF.
- * Pass `targetId` — the id of the div to capture (default: 'results-root').
+ * Scientific data export toolbar: GeoJSON, CSV, server-generated vector PDF report, and clean Print.
  */
-export default function PDFExportButton({ city, targetId = 'results-root' }) {
-  const [exporting, setExporting] = useState(false)
+export default function PDFExportButton({ city, seasonalYear = null, scenario = null }) {
+  const [pdfStatus, setPdfStatus] = useState('idle') // 'idle' | 'loading' | 'done' | 'error'
+  const [pdfError, setPdfError] = useState(null)
+  const resetTimerRef = useRef(null)
+  const controllerRef = useRef(null)
 
-  const handleExport = async () => {
-    setExporting(true)
-    try {
-      const element = document.getElementById(targetId)
-      if (!element) throw new Error('Target element not found')
-
-      const canvas = await html2canvas(element, {
-        scale: 1.5,           // crisp but not enormous
-        useCORS: true,        // allow GEE tile images
-        backgroundColor: '#0a0a0f',
-        logging: false,
-      })
-
-      const imgData = canvas.toDataURL('image/jpeg', 0.85)
-      const pdf     = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
-
-      const pageW  = pdf.internal.pageSize.getWidth()
-      const pageH  = pdf.internal.pageSize.getHeight()
-      const imgW   = pageW
-      const imgH   = (canvas.height * pageW) / canvas.width
-
-      // ── multi-page support ────────────────────────────────────────────────
-      let yOffset = 0
-      while (yOffset < imgH) {
-        if (yOffset > 0) pdf.addPage()
-        pdf.addImage(imgData, 'JPEG', 0, -yOffset, imgW, imgH)
-        yOffset += pageH
-      }
-
-      pdf.save(`UHI_Report_${city}_${new Date().getFullYear()}.pdf`)
-    } catch (err) {
-      console.error('PDF export failed:', err)
-      alert('PDF export failed. Please try again.')
-    } finally {
-      setExporting(false)
+  useEffect(() => {
+    return () => {
+      controllerRef.current?.abort()
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
     }
+  }, [])
+
+  const handleDownloadPdf = async () => {
+    if (!city || pdfStatus === 'loading') return
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+
+    setPdfStatus('loading')
+    setPdfError(null)
+
+    const res = await downloadPdfReport(city, {
+      year: seasonalYear,
+      greenPct: scenario?.greenPct ?? 0,
+      roofPct: scenario?.roofPct ?? 0,
+      waterPct: scenario?.waterPct ?? 0,
+      signal: controller.signal,
+    })
+
+    if (res.aborted) {
+      setPdfStatus('idle')
+      return
+    }
+    if (res.error || !res.blob) {
+      setPdfStatus('error')
+      setPdfError(res.message || 'Could not generate PDF report.')
+      return
+    }
+
+    const blobUrl = URL.createObjectURL(res.blob)
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = res.filename || 'uhi_report.pdf'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000)
+
+    setPdfStatus('done')
+    if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+    resetTimerRef.current = setTimeout(() => setPdfStatus('idle'), 2800)
   }
 
+  const handlePrintReport = () => {
+    const prevTitle = document.title
+    const shortCity = String(city || 'City').split(',')[0].trim()
+    document.title = `Urban Heat Island Assessment - ${shortCity}`
+    const restoreTitle = () => {
+      document.title = prevTitle
+      window.removeEventListener('afterprint', restoreTitle)
+    }
+    window.addEventListener('afterprint', restoreTitle)
+    window.print()
+    // Fallback restore in environments where afterprint does not fire
+    setTimeout(restoreTitle, 1500)
+  }
+
+  const pdfBtnLabel =
+    pdfStatus === 'loading'
+      ? '⏳ BUILDING PDF...'
+      : pdfStatus === 'done'
+        ? '✅ PDF SAVED'
+        : '📄 DOWNLOAD PDF'
+
   return (
-    <button
-      onClick={handleExport}
-      disabled={exporting}
-      className="btn-heat"
-      style={{
-        display:     'flex',
-        alignItems:  'center',
-        gap:         8,
-        padding:     '10px 20px',
-        fontSize:    13,
-        cursor:      exporting ? 'wait' : 'pointer',
-        opacity:     exporting ? 0.7 : 1,
-        transition:  'opacity 0.2s',
-      }}
-    >
-      {exporting ? (
-        <>
-          <span style={{ animation: 'spin 1s linear infinite', display: 'inline-block' }}>
-            ⟳
-          </span>
-          GENERATING PDF...
-        </>
-      ) : (
-        <>📄 EXPORT PDF REPORT</>
+    <div className="no-print" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <a
+          href={getExportUrl('geojson', city)}
+          download
+          className="btn-accent"
+          style={{ textDecoration: 'none', padding: '8px 12px', fontSize: 10 }}
+        >
+          ⬇ GEOJSON
+        </a>
+        <a
+          href={getExportUrl('csv', city)}
+          download
+          className="btn-accent"
+          style={{ textDecoration: 'none', padding: '8px 12px', fontSize: 10 }}
+        >
+          ⬇ CSV
+        </a>
+        <button
+          type="button"
+          onClick={handlePrintReport}
+          className="btn-accent"
+          style={{ padding: '8px 12px', fontSize: 10 }}
+          title="Print clean white-paper assessment report"
+        >
+          🖨️ PRINT
+        </button>
+        <button
+          type="button"
+          onClick={handleDownloadPdf}
+          disabled={pdfStatus === 'loading'}
+          className="btn-heat"
+          style={{ padding: '8px 14px', fontSize: 10 }}
+          title="Generate and download multi-page vector PDF report"
+        >
+          {pdfBtnLabel}
+        </button>
+      </div>
+      {pdfStatus === 'error' && pdfError && (
+        <div
+          role="alert"
+          style={{
+            fontFamily: 'Share Tech Mono',
+            fontSize: 10,
+            color: 'var(--danger)',
+            background: 'rgba(239,68,68,0.12)',
+            border: '1px solid var(--danger)',
+            borderRadius: 4,
+            padding: '3px 8px',
+            maxWidth: 340,
+          }}
+        >
+          ⚠️ {pdfError}
+        </div>
       )}
-    </button>
+    </div>
   )
 }

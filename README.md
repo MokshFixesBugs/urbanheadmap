@@ -1,273 +1,125 @@
-# 🌡️ Urban Heat Island (UHI) Detector
+# 🌡️ Urban Heat Island (UHI) Intelligence Platform v2.0
 
-A full-stack web application that detects, analyzes, and visualizes **Urban Heat Island** effects using real-time **Landsat 8** satellite imagery via **Google Earth Engine**. Search any city worldwide to get emissivity-corrected Land Surface Temperature data, zone-level analysis, historical trends, and AI-prioritized mitigation strategies.
-
----
-
-## 📸 Demo
-
-> _Add screenshots here — home page, results page, thermal map, charts_
+A production-ready full-stack Earth-Observation platform for quantifying, mapping, and mitigating **Surface Urban Heat Islands (SUHI)** using **Landsat 8 & 9 Collection 2 Level-2**, **ESA WorldCover 10 m**, **MODIS Day/Night LST**, **JRC GHSL Population & Building Height**, **Open-Meteo live heat stress**, and **Gemini AI** structured cooling advisories.
 
 ---
 
-## ✨ Features
+## ✨ Core Capabilities
 
-- 🛰️ **Live Satellite Data** — Landsat 8 Collection 2 via Google Earth Engine, filtered for <20% cloud cover
-- 🌡️ **LST Computation** — Emissivity-corrected Land Surface Temperature using NDVI-based proportional vegetation
-- 🗺️ **Interactive Thermal Map** — Real GEE tile layers with toggleable NDVI overlay and hotspot markers
-- 📊 **Zone Analysis** — Mean LST and NDVI for CBD, Industrial, Residential, Suburban, Parks, and Water zones
-- 📈 **Historical Trend** — Urban vs suburban vs green area LST from 2015 to 2024
-- 🌿 **NDVI Correlation** — 200-point scatter plot of vegetation index vs surface temperature
-- 🥧 **Land Cover Breakdown** — Built-up, Vegetation, Water, Bare Soil, and Mixed area percentages
-- 🌦️ **Seasonal Comparison** — LST and NDVI across Summer, Monsoon, Autumn, and Winter
-- ⚙️ **Mitigation Simulator** — Sliders for green cover, cool roofs, and water features with real-time LST reduction and carbon offset estimates
-- 🌳 **Mitigation Strategies** — 7 prioritized cooling interventions ranked by UHI severity (LOW / MODERATE / CRITICAL)
-- ⚖️ **City Comparison** — Side-by-side UHI statistics for any two cities
-- 📄 **PDF Export** — Download a full analysis report
-- 📱 **Responsive Design** — Mobile, tablet, and desktop layouts
+- 🛰️ **USGS Collection 2 Level-2 Physics** — Native `ST_B10` (`DN × 0.00341802 + 149.0 - 273.15`) ASTER-GED emissivity-corrected LST, `ST_QA` uncertainty (`±°C`), strict `QA_PIXEL` bits `0–5` + `QA_RADSAT` cloud/cirrus/shadow/snow masking, scaled `SR_B2–SR_B7` optical reflectance, and Liang (2001) shortwave broadband albedo.
+- 🏔️ **Yale SUE-Inspired Rural Baseline** — Compares `ESA/WorldCover/v200` built-up pixels (`class 50`) against an elevation-controlled (`±150 m` DEM band via SRTM / Copernicus GLO-30) non-urban `10 km` rural buffer, supporting both positive UHI and negative Desert Oasis Cool Island signatures.
+- 🌙 **Diurnal & Equity Intelligence** — MODIS Terra + Aqua (`MOD11A2` / `MYD11A2`) day/night SUHI paired with `JRC/GHSL/P2023A/GHS_POP` population exposure (`> P90` LST) and `GHS_BUILT_H` building height.
+- 🗺️ **6-Layer Interactive Thermal GIS** — Esri Dark Canvas, Esri Satellite, and OSM basemaps with toggleable `30m LST`, `5-Tier TPL Severity`, `NDVI`, `Albedo`, `MODIS Night`, and `Heat Risk` overlays, dynamic calibrated legends, Spatial-NMS hotspots, and click-anywhere `/api/inspect` 30 m pixel inspection.
+- ⏱️ **Real Multi-Decade Swipe & Trends** — Synchronized `2015–2017` vs. current thermal map swipe on a shared stretch, real Urban / Peri-Urban / Green Belt multi-year trends (`°C/decade`), OLS NDVI–LST regression (`r`, `R²`, `p-value`), and hemisphere/monsoon-aware seasonal analysis.
+- ⚙️ **Calibrated Mitigation Simulator** — EPA/Santamouris diminishing-returns model modulated by built-up area, vegetation deficit, and relative humidity, estimating both surface LST drop, 2 m air temperature drop, i-Tree CO₂ sequestration (`t/yr`), and cooling energy savings (`%`).
+- 🤖 **Structured AI Advisory + Rule Fallback** — Official `google-genai` SDK with strict Pydantic `response_schema` and deterministic scientific fallback if no key is configured.
+- ☁️ **Live Ambient Weather & Heat Index** — Keyless Open-Meteo 2 m air temp, NOAA Rothfusz Heat Index, NWS stress classification, and 7-day forecast.
+- 📦 **Production FastAPI Backend** — Async Uvicorn runtime, SQLite WAL persistent TTL cache, SlowAPI rate limiting, SSE streaming progress (`/api/analyze/stream`), OpenAPI docs (`/api/docs`), GeoJSON/CSV/Print-PDF exports, and Docker Compose packaging.
 
 ---
 
-## 🛠️ Tech Stack
+## ⚙️ Configuration (`backend/.env`)
 
-| Layer | Technology |
-|---|---|
-| Frontend | React + Vite, Tailwind CSS, Recharts, Leaflet |
-| Backend | Python Flask REST API |
-| Satellite | Google Earth Engine (`earthengine-api`) |
-| Geocoding | Geopy (Nominatim / OpenStreetMap) |
-| Animation | Framer Motion |
-| PDF Export | jsPDF + html2canvas |
-
----
-
-## 📁 Project Structure
-
-```
-uhi-detector/
-├── backend/
-│   ├── app.py              # Flask API — all route handlers
-│   ├── gee_analysis.py     # GEE logic: LST, NDVI, zones, hotspots, tiles, trends, seasonal
-│   ├── geocoder.py         # City name → bounding box via Nominatim
-│   ├── mitigation.py       # Strategy engine + mitigation simulator
-│   └── requirements.txt
-└── frontend/
-    └── src/
-        ├── components/     # BeforeAfterSlider, HeatMap, TrendChart, ZoneChart, etc.
-        ├── pages/          # Home.jsx + Results.jsx
-        ├── api/            # Axios service (uhiService.js)
-        ├── utils/          # shareLink.js
-        ├── App.jsx
-        └── main.jsx
-```
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-
-- Python 3.10+
-- Node.js 18+
-- A [Google Earth Engine](https://earthengine.google.com/) account with a Cloud project
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/ankur8178/uhi-detector.git
-cd uhi-detector
-```
-
-### 2. Backend Setup
-
-```bash
-cd backend
-python3 -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-#### Authenticate Google Earth Engine
-
-```bash
-python -c "import ee; ee.Authenticate()"
-```
-
-Sign in with the Google account that has GEE access.
-
-#### Configure Environment Variables (`backend/.env`)
-
-Copy `backend/.env.example` to `backend/.env` (never commit `backend/.env`) and fill in your own credentials:
+Copy `backend/.env.example` to `backend/.env`:
 
 ```env
-GEE_PROJECT=your-gee-project-id
+GEE_PROJECT=your-gcp-earth-engine-project-id
+GEE_FALLBACK_PROJECT=your-backup-gee-project-id
+DATA_MODE=auto          # auto | gee | fallback
 GEMINI_API_KEY=your-gemini-api-key
+GEMINI_FALLBACK_API_KEY=your-backup-gemini-api-key
 GEMINI_MODEL=gemini-3.5-flash
+GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
+API_KEYS_UI_ENABLED=true
+API_KEYS_ADMIN_TOKEN=
+API_KEYS_ALLOW_REMOTE=false
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+CACHE_DB_PATH=data/uhi_cache.db
+CACHE_MAX_ENTRIES=5000
+GEE_TILE_TTL_S=1800
+RATE_LIMIT_ENABLED=true
+LOG_LEVEL=INFO
 ```
 
-Get your project ID from [Google Cloud Console](https://console.cloud.google.com).
+> **Homepage API Keys Manager:** You can also enter, verify, or clear primary and fallback credentials directly from the **API Keys** section at the bottom of the homepage (`http://localhost:5173/#api-keys`). Values are validated, written atomically to `backend/.env` (never stored in browser storage), and hot-reloaded in-process. By default, web writes are restricted to localhost unless `API_KEYS_ADMIN_TOKEN` is configured.
 
-#### Start the Flask server
+> **Note on `DATA_MODE=auto`:** When `GEE_PROJECT` is set and Earth Engine credentials are authorized (`earthengine authenticate`), live multi-sensor GEE data is used. When `GEE_PROJECT` is unset, the backend transparently runs in **Scientific Fallback Demo Mode** (`provenance.data_mode = "fallback_demo"`) with a prominent UI banner and local RGBA PNG raster tiles so every endpoint, map layer, and test remains functional.
 
-```bash
-python app.py
-# Runs on http://127.0.0.1:5000
+---
+
+## 🚀 Running Locally
+
+### Option A: Windows Control Console (`run.bat`)
+Double-click `run.bat` to open the single-file interactive **Control Console** to **Start**, **Stop**, **Restart**, check **Status & Health**, or run **Tests**.
+
+CLI usage:
+```bat
+run.bat start [--reload] [--no-browser] [--no-pause]   # Start Backend (:5000) & Frontend (:5173)
+run.bat stop [--no-pause]                               # Stop all UrbanHeat servers & console windows
+run.bat toggle [--no-browser] [--no-pause]              # Auto-start if stopped, or stop if running
+run.bat restart [--reload] [--no-browser] [--no-pause] # Clean restart
+run.bat status [--no-pause]                             # Check live port PIDs & /api/health
+run.bat test [--no-pause]                               # Run backend pytest + frontend lint & Vitest
 ```
 
-### 3. Frontend Setup
-
+### Option B: Manual Development
 ```bash
+# Backend
+cd backend
+python -m venv venv
+venv\Scripts\activate      # macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 5000
+
+# Frontend (new terminal)
 cd frontend
 npm install
 npm run dev
-# Runs on http://localhost:5173
 ```
+Open `http://localhost:5173` (API docs at `http://127.0.0.1:5000/api/docs`).
 
-API calls to `/api/*` are proxied to `localhost:5000` via `vite.config.js`.
+### Option C: Docker Compose
+```bash
+docker compose up --build
+```
+Serves the production app on `http://localhost:8080` and API on `http://localhost:5000`.
+
+---
+
+## 🧪 Testing & Verification
+
+```bash
+# Backend pytest suite
+cd backend
+venv\Scripts\python.exe -m pytest tests -v
+
+# Frontend lint, unit tests, and production bundle
+cd frontend
+npm run lint
+npm test
+npm run build
+```
 
 ---
 
 ## 🔌 API Reference
 
-All endpoints accept GET requests and return JSON.
-
-| Endpoint | Parameters | Description |
+| Endpoint | Method | Description |
 |---|---|---|
-| `/api/analyze` | `city` | Full UHI analysis — LST, NDVI, zones, land cover, hotspots, map tiles |
-| `/api/trend` | `city` | Historical LST trend 2015–2024 (urban / suburban / green) |
-| `/api/seasonal` | `city`, `year` | LST and NDVI by season (Summer, Monsoon, Autumn, Winter) |
-| `/api/compare` | `city1`, `city2` | Side-by-side UHI analysis for two cities |
-| `/api/simulate` | `city`, `greenPct`, `roofPct`, `waterPct` | Mitigation simulation with LST drop and carbon offset |
-
-#### Example
-
-```bash
-curl "http://localhost:5000/api/analyze?city=Mumbai"
-curl "http://localhost:5000/api/compare?city1=Delhi&city2=Chennai"
-curl "http://localhost:5000/api/simulate?city=Bengaluru&greenPct=20&roofPct=10&waterPct=5"
-```
-
-#### Sample Response — `/api/analyze`
-
-```json
-{
-  "city": "Mumbai",
-  "uhi_intensity": 3.38,
-  "urban_lst": 42.1,
-  "rural_lst": 38.72,
-  "peak_lst": 48.86,
-  "avg_ndvi": 0.043,
-  "hotspot_count": 5,
-  "zone_stats": { "CBD": { "lst": 45.2, "ndvi": 0.02 }, "Parks": { "lst": 33.1, "ndvi": 0.61 } },
-  "land_cover": { "Built-up": 58.3, "Vegetation": 12.1, "Water": 9.4 },
-  "mitigation": { "severity": "MODERATE", "strategies": [...] }
-}
-```
-
----
-
-## 🧠 How It Works
-
-### Land Surface Temperature
-
-LST is computed from Landsat 8 Band 10 (thermal infrared) using an emissivity correction:
-
-1. **NDVI** is derived from Bands 5 (NIR) and 4 (Red)
-2. **Proportion of Vegetation (Pv)** is calculated from NDVI min/max bounds
-3. **Emissivity (ε)** is estimated as `ε = 0.004 × Pv + 0.986`
-4. **Brightness Temperature (BT)** is retrieved from Band 10 and converted to Kelvin
-5. **LST** is derived using the Planck function inversion and converted to Celsius
-
-### UHI Intensity
-
-UHI intensity = mean LST of the urban core (inner 40% of the bounding box) minus mean LST of the full city extent — reflecting the rural-urban temperature differential.
-
-### Mitigation Simulator
-
-| Intervention | LST reduction per % applied |
-|---|---|
-| Green cover (trees, parks) | 0.08°C / % |
-| Cool / reflective roofs | 0.05°C / % |
-| Water features | 0.04°C / % |
-
-Carbon offset is estimated at 2.5 kg CO₂ per m² of green cover added.
-
----
-
-## 🎨 Design
-
-- **Fonts:** Orbitron (headings) · Share Tech Mono (data) · Rajdhani (body)
-- **Theme:** Dark thermal instrument aesthetic
-- **Color palette:**
-
-| Token | Color | Use |
-|---|---|---|
-| `--heat1` | `#a83a1a` | Extreme heat values |
-| `--heat2` | `#c45a1a` | High heat / primary CTA |
-| `--cool1` | `#1e6a90` | Cool zones / NDVI |
-| `--accent` | `#1d5a78` | Interactive elements |
-
----
-
-## ⚙️ Configuration
-
-| Setting | Value |
-|---|---|
-| Flask port | `5000` |
-| Vite dev port | `5173` |
-| API proxy | `/api` → `localhost:5000` (via `vite.config.js`) |
-| GEE credentials | Stored locally at `~/.config/earthengine/` after authentication |
-| Landsat collection | `LANDSAT/LC08/C02/T1_L2` |
-| Cloud filter | `< 20%` cloud cover |
-| Analysis period | `2023-01-01` to `2024-12-31` (median composite) |
-
----
-
-## 🐛 Troubleshooting
-
-| Problem | Solution |
-|---|---|
-| `GEE initialization failed` | Run `python -c "import ee; ee.Authenticate()"` and re-run |
-| `pip` not found | Use `pip3` or `python3 -m pip` |
-| Map tiles not loading | Check that the GEE tile URL is returned in the `/api/analyze` response |
-| CORS error in browser | Ensure Flask is running on port 5000 before starting Vite |
-| `venv` not found | Run `python3 -m venv venv` first |
-| Seasonal data empty | Some season/year combinations have insufficient Landsat coverage — try a different year |
-
----
-
-## 📦 Dependencies
-
-### Backend (`requirements.txt`)
-```
-flask
-flask-cors
-earthengine-api
-geopy
-numpy
-```
-
-### Frontend (`package.json`)
-```
-react, react-dom, react-router-dom
-react-leaflet, leaflet
-recharts
-axios
-framer-motion
-jspdf, html2canvas
-```
-
----
-
-## 🙏 Acknowledgements
-
-- [Google Earth Engine](https://earthengine.google.com/) — satellite data platform
-- [Landsat 8 Collection 2](https://www.usgs.gov/landsat-missions/landsat-8) — USGS / NASA
-- [OpenStreetMap / Nominatim](https://www.openstreetmap.org/) — geocoding
-- [CARTO Dark Matter](https://carto.com/basemaps/) — base map tiles
-
----
-
-## 📄 License
-
-MIT License — free to use for educational and research purposes.
+| `/api/health` | `GET` | Provider readiness (`live_gee` vs `fallback_demo`), Gemini & SQLite cache stats |
+| `/api/keys` | `GET` | Masked API key & fallback readiness status + keyless service inventory |
+| `/api/keys` | `PUT` | Validate & save allowlisted API keys/models to `backend/.env` with live reload |
+| `/api/keys/verify` | `POST` | Live connectivity check for configured primary & fallback Gemini/GEE slots |
+| `/api/geocode?q=` | `GET` | Cached worldwide Nominatim city autocomplete |
+| `/api/analyze?city=` | `GET` | Full EO, diurnal, population, weather, regression, tiles & mitigation payload |
+| `/api/analyze/stream?city=` | `GET` | SSE real-time pipeline progress stream |
+| `/api/tiles/fallback/{city_key}/{layer}/{z}/{x}/{y}.png` | `GET` | Synthetic fallback RGBA PNG raster tiles (`fallback_demo` / circuit-breaker recovery) |
+| `/api/inspect?city=&lat=&lng=` | `GET` | 30 m pixel inspection (LST, anomaly, spectral indices, WorldCover, population) |
+| `/api/trend?city=` | `GET` | Multi-year Urban / Peri-Urban / Green Canopy LST trend + `°C/decade` |
+| `/api/seasonal?city=&year=` | `GET` | Climate-regime seasonal LST, SUHI delta & NDVI |
+| `/api/compare?city1=&city2=` | `GET` | Concurrent side-by-side city UHI benchmark |
+| `/api/simulate?city=&greenPct=&roofPct=&waterPct=` | `GET` | Physics-calibrated mitigation simulation (reads cached city context) |
+| `/api/suggest` | `POST` | Structured Gemini AI / rule-based cooling advisories |
+| `/api/export/geojson?city=` | `GET` | RFC 7946 GeoJSON study extent + hotspot export |
+| `/api/export/csv?city=` | `GET` | RFC 4180 CSV thermal & hotspot report export |
+| `/api/export/pdf?city=` | `GET` | Publication-grade multi-page vector PDF assessment report (optional `year`, `green_pct`, `roof_pct`, `water_pct`, `inline`) |

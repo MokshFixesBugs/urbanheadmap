@@ -1,37 +1,74 @@
-import { motion } from 'framer-motion'
+import { useCallback, useEffect, useState } from 'react'
+import { motion as Motion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
+import ApiKeysSection from '../components/ApiKeysSection'
 import SearchBar from '../components/SearchBar'
+import { getHealth } from '../api/uhiService'
+import { clearSearchHistory, getSearchHistory } from '../utils/storage'
 
 const features = [
   {
     icon: '🛰️',
-    title: 'Satellite Detection',
-    desc: 'Real-time Landsat 8 imagery processed via Google Earth Engine to compute Land Surface Temperature.'
+    title: 'Multi-Sensor EO Pipeline',
+    desc: 'Landsat 8+9 C2 L2 (30 m LST), ESA WorldCover 10 m, MODIS Day/Night SUHI, and GHSL population exposure.',
   },
   {
     icon: '🌡️',
-    title: 'Thermal Analysis',
-    desc: 'NDVI, NDBI, emissivity-corrected LST, and zone-based heat classification for 6 urban zone types.'
+    title: 'Elevation-Controlled SUHI',
+    desc: 'Yale SUE-inspired rural baseline (±150 m DEM band), Liang broadband albedo, and live Open-Meteo Heat Index.',
   },
   {
     icon: '🌿',
-    title: 'Mitigation Strategies',
-    desc: 'AI-prioritized cooling interventions based on UHI severity — from green roofs to urban forests.'
-  }
+    title: 'Calibrated Mitigation & AI',
+    desc: 'EPA/Santamouris diminishing-returns cooling simulator paired with structured Gemini AI advisories.',
+  },
 ]
 
 const fadeUp = {
-  hidden: { opacity: 0, y: 40 },
-  show:   { opacity: 1, y: 0 }
+  hidden: { opacity: 0, y: 28 },
+  show:   { opacity: 1, y: 0 },
 }
 
 export default function Home() {
-  const navigate  = useNavigate()
-  const history   = JSON.parse(localStorage.getItem('uhiHistory') || '[]')
+  const navigate = useNavigate()
+  const [history, setHistory] = useState(() => getSearchHistory())
+  const [health, setHealth] = useState(null)
+
+  const refreshHealth = useCallback(() => {
+    return getHealth().then(res => {
+      if (!res.error) setHealth(res)
+    })
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    let retryTimer = null
+    const controller = new AbortController()
+    const retryDelays = [1500, 2500, 4000]
+
+    const fetchHealth = (attempt) => {
+      getHealth({ signal: controller.signal }).then(res => {
+        if (!active || res.aborted) return
+        if (!res.error) {
+          setHealth(res)
+        } else if (res.backendUnavailable && attempt < retryDelays.length) {
+          retryTimer = setTimeout(() => {
+            if (active) fetchHealth(attempt + 1)
+          }, retryDelays[attempt])
+        }
+      })
+    }
+
+    fetchHealth(0)
+    return () => {
+      active = false
+      if (retryTimer !== null) clearTimeout(retryTimer)
+      controller.abort()
+    }
+  }, [])
 
   const clearHistory = () => {
-    localStorage.removeItem('uhiHistory')
-    window.location.reload()
+    setHistory(clearSearchHistory())
   }
 
   return (
@@ -39,169 +76,155 @@ export default function Home() {
       minHeight: '100vh', display: 'flex',
       flexDirection: 'column', alignItems: 'center',
       justifyContent: 'center', padding: '40px 20px',
-      position: 'relative', overflow: 'hidden',
+      position: 'relative', overflowX: 'hidden',
     }}>
-
-      {/* Background glow blobs */}
       <div style={{
-        position: 'absolute', top: '20%', left: '10%',
+        position: 'absolute', top: '18%', left: '10%',
         width: 400, height: 400, borderRadius: '50%',
-        background: 'radial-gradient(circle, rgba(255,102,0,0.06) 0%, transparent 70%)',
+        background: 'radial-gradient(circle, rgba(234,106,40,0.06) 0%, transparent 70%)',
         pointerEvents: 'none',
       }} />
       <div style={{
-        position: 'absolute', bottom: '20%', right: '10%',
-        width: 300, height: 300, borderRadius: '50%',
-        background: 'radial-gradient(circle, rgba(0,229,255,0.05) 0%, transparent 70%)',
+        position: 'absolute', bottom: '18%', right: '10%',
+        width: 320, height: 320, borderRadius: '50%',
+        background: 'radial-gradient(circle, rgba(56,189,248,0.06) 0%, transparent 70%)',
         pointerEvents: 'none',
       }} />
 
-      {/* Hero content */}
-      <motion.div
-        variants={{ show: { transition: { staggerChildren: 0.15 } } }}
-        initial="hidden" animate="show"
-        style={{ textAlign: 'center', maxWidth: 700, zIndex: 1 }}
+      <Motion.div
+        variants={{ show: { transition: { staggerChildren: 0.12 } } }}
+        initial="hidden"
+        animate="show"
+        style={{ textAlign: 'center', maxWidth: 720, position: 'relative', zIndex: 20 }}
       >
-        {/* Badge */}
-        <motion.div variants={fadeUp}>
+        <Motion.div variants={fadeUp} style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginBottom: 24 }}>
           <span style={{
             fontFamily: 'Share Tech Mono', fontSize: 11,
-            color: 'var(--accent)', letterSpacing: 3,
+            color: 'var(--accent)', letterSpacing: 2,
             border: '1px solid var(--accent)',
-            padding: '4px 16px', borderRadius: 20,
-            display: 'inline-block', marginBottom: 24,
+            padding: '4px 14px', borderRadius: 20,
           }}>
-            ◉ LIVE SATELLITE ANALYSIS
+            ◉ URBAN HEAT INTELLIGENCE v2.0
           </span>
-        </motion.div>
+          {health && (
+            <>
+              <span style={{
+                fontFamily: 'Share Tech Mono', fontSize: 11,
+                color: health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)',
+                border: `1px solid ${health.data_mode === 'live_gee' ? 'var(--ok)' : 'var(--warn)'}`,
+                padding: '4px 12px', borderRadius: 20,
+              }}>
+                {health.data_mode === 'live_gee' ? '● GEE LIVE' : '◐ FALLBACK DEMO MODE'}
+              </span>
+              <span style={{
+                fontFamily: 'Share Tech Mono', fontSize: 11,
+                color: health.gemini_configured ? 'var(--ok)' : 'var(--dim)',
+                border: `1px solid ${health.gemini_configured ? 'var(--ok)' : 'var(--border)'}`,
+                padding: '4px 12px', borderRadius: 20,
+              }}>
+                {health.gemini_configured ? '● GEMINI AI READY' : '○ GEMINI RULE FALLBACK'}
+              </span>
+            </>
+          )}
+          <a
+            href="#api-keys"
+            style={{
+              fontFamily: 'Share Tech Mono', fontSize: 11,
+              color: 'var(--accent)',
+              border: '1px solid var(--border)',
+              padding: '4px 12px', borderRadius: 20,
+              textDecoration: 'none',
+            }}
+          >
+            🔑 API KEYS
+          </a>
+        </Motion.div>
 
-        {/* Title */}
-        <motion.h1 variants={fadeUp} style={{
+        <Motion.h1 variants={fadeUp} style={{
           fontFamily: 'Orbitron', fontWeight: 900,
-          fontSize: 'clamp(28px, 5vw, 56px)',
-          lineHeight: 1.2, marginBottom: 20, letterSpacing: 2,
+          fontSize: 'clamp(28px, 5vw, 54px)',
+          lineHeight: 1.2, marginBottom: 18, letterSpacing: 2,
         }}>
-          Urban{' '}
-          <span style={{ color: 'var(--heat2)' }} className="glow-heat">
-            Heat Island
-          </span>
+          Urban <span style={{ color: 'var(--heat2)' }}>Heat Island</span>
           <br />Detector
-        </motion.h1>
+        </Motion.h1>
 
-        {/* Subtitle */}
-        <motion.p variants={fadeUp} style={{
+        <Motion.p variants={fadeUp} style={{
           fontFamily: 'Rajdhani', fontSize: 18,
-          color: 'var(--dim)', marginBottom: 40, lineHeight: 1.6,
+          color: 'var(--dim)', marginBottom: 34, lineHeight: 1.6,
         }}>
-          Enter any city to detect UHI effect using live{' '}
-          <span style={{ color: 'var(--accent)' }}>Landsat 8</span> satellite data
-        </motion.p>
+          Search any city worldwide for <span style={{ color: 'var(--accent)' }}>Landsat 8+9</span> thermal analysis,
+          day/night SUHI, population heat-risk, and AI cooling advisories.
+        </Motion.p>
 
-        {/* Search bar */}
-        <motion.div variants={fadeUp}
-          style={{ display: 'flex', justifyContent: 'center', marginBottom: 20 }}>
+        <Motion.div variants={fadeUp} style={{ display: 'flex', justifyContent: 'center', marginBottom: 20 }}>
           <SearchBar large />
-        </motion.div>
+        </Motion.div>
 
-        {/* Search history chips */}
         {history.length > 0 && (
-          <motion.div variants={fadeUp}
-            style={{ display: 'flex', gap: 8, justifyContent: 'center',
-              flexWrap: 'wrap', marginBottom: 16 }}>
-            <span style={{ fontFamily: 'Share Tech Mono', fontSize: 11,
-              color: 'var(--dim)', alignSelf: 'center' }}>Recent:</span>
+          <Motion.div variants={fadeUp} style={{
+            display: 'flex', gap: 8, justifyContent: 'center',
+            flexWrap: 'wrap', marginBottom: 16,
+          }}>
+            <span style={{ fontFamily: 'Share Tech Mono', fontSize: 11, color: 'var(--dim)', alignSelf: 'center' }}>
+              Recent:
+            </span>
             {history.map(city => (
-              <button key={city}
+              <button
+                key={city}
+                type="button"
                 onClick={() => navigate(`/results?city=${encodeURIComponent(city)}`)}
                 style={{
                   background: 'transparent', border: '1px solid var(--border)',
                   color: 'var(--text)', fontFamily: 'Share Tech Mono',
-                  fontSize: 11, padding: '4px 12px', borderRadius: 20,
-                  cursor: 'pointer', transition: 'all 0.2s',
-                }}
-                onMouseEnter={e => {
-                  e.currentTarget.style.borderColor = 'var(--accent)'
-                  e.currentTarget.style.color = 'var(--accent)'
-                }}
-                onMouseLeave={e => {
-                  e.currentTarget.style.borderColor = 'var(--border)'
-                  e.currentTarget.style.color = 'var(--text)'
+                  fontSize: 11, padding: '4px 12px', borderRadius: 20, cursor: 'pointer',
                 }}
               >
                 {city}
               </button>
             ))}
-            <button onClick={clearHistory}
+            <button
+              type="button"
+              onClick={clearHistory}
               style={{
                 background: 'transparent', border: 'none',
                 color: 'var(--dim)', fontSize: 11, cursor: 'pointer',
                 fontFamily: 'Share Tech Mono',
-              }}>✕ clear</button>
-          </motion.div>
+              }}
+            >
+              ✕ clear
+            </button>
+          </Motion.div>
         )}
-      </motion.div>
+      </Motion.div>
 
-      {/* Feature cards */}
-      <motion.div
-        variants={{ show: { transition: { staggerChildren: 0.15, delayChildren: 0.4 } } }}
-        initial="hidden" animate="show"
+      <Motion.div
+        variants={{ show: { transition: { staggerChildren: 0.12, delayChildren: 0.3 } } }}
+        initial="hidden"
+        animate="show"
         style={{
           display: 'grid',
           gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-          gap: 20, maxWidth: 800, width: '100%', marginTop: 60, zIndex: 1,
+          gap: 20, maxWidth: 860, width: '100%', marginTop: 52, position: 'relative', zIndex: 1,
         }}
       >
         {features.map(f => (
-          <motion.div key={f.title} variants={fadeUp}
-            className="panel"
-            style={{ padding: 24, textAlign: 'center' }}
-          >
-            <div style={{ fontSize: 36, marginBottom: 12 }}>{f.icon}</div>
+          <Motion.div key={f.title} variants={fadeUp} className="panel" style={{ padding: 24, textAlign: 'center' }}>
+            <div style={{ fontSize: 34, marginBottom: 12 }}>{f.icon}</div>
             <div style={{
               fontFamily: 'Orbitron', fontSize: 13, fontWeight: 700,
               color: 'var(--accent)', marginBottom: 10, letterSpacing: 1,
             }}>
               {f.title}
             </div>
-            <div style={{
-              fontFamily: 'Rajdhani', fontSize: 14,
-              color: 'var(--dim)', lineHeight: 1.6,
-            }}>
+            <div style={{ fontFamily: 'Rajdhani', fontSize: 14, color: 'var(--dim)', lineHeight: 1.55 }}>
               {f.desc}
             </div>
-          </motion.div>
+          </Motion.div>
         ))}
-      </motion.div>
+      </Motion.div>
 
-      {/* City skyline SVG */}
-      <div style={{
-        position: 'absolute', bottom: 0, left: 0, right: 0,
-        pointerEvents: 'none', opacity: 0.15,
-      }}>
-        <svg viewBox="0 0 1440 200" xmlns="http://www.w3.org/2000/svg"
-          style={{ width: '100%', display: 'block' }}>
-          <rect x="0"    y="120" width="60"  height="80"  fill="var(--accent)" />
-          <rect x="70"   y="80"  width="40"  height="120" fill="var(--accent)" />
-          <rect x="120"  y="100" width="80"  height="100" fill="var(--accent)" />
-          <rect x="210"  y="60"  width="50"  height="140" fill="var(--accent)" />
-          <rect x="270"  y="90"  width="70"  height="110" fill="var(--accent)" />
-          <rect x="350"  y="40"  width="40"  height="160" fill="var(--heat2)"  />
-          <rect x="400"  y="70"  width="60"  height="130" fill="var(--accent)" />
-          <rect x="470"  y="110" width="90"  height="90"  fill="var(--accent)" />
-          <rect x="570"  y="50"  width="45"  height="150" fill="var(--heat2)"  />
-          <rect x="625"  y="80"  width="80"  height="120" fill="var(--accent)" />
-          <rect x="715"  y="30"  width="55"  height="170" fill="var(--heat1)"  />
-          <rect x="780"  y="70"  width="70"  height="130" fill="var(--accent)" />
-          <rect x="860"  y="100" width="50"  height="100" fill="var(--accent)" />
-          <rect x="920"  y="55"  width="40"  height="145" fill="var(--heat2)"  />
-          <rect x="970"  y="85"  width="90"  height="115" fill="var(--accent)" />
-          <rect x="1070" y="45"  width="50"  height="155" fill="var(--accent)" />
-          <rect x="1130" y="75"  width="65"  height="125" fill="var(--heat2)"  />
-          <rect x="1205" y="95"  width="80"  height="105" fill="var(--accent)" />
-          <rect x="1295" y="60"  width="45"  height="140" fill="var(--accent)" />
-          <rect x="1350" y="90"  width="90"  height="110" fill="var(--accent)" />
-        </svg>
-      </div>
+      <ApiKeysSection onKeysUpdated={refreshHealth} />
     </div>
   )
 }

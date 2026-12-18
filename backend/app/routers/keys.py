@@ -8,6 +8,13 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.config import get_settings
 from app.limiter import limiter
+from app.request_keys import (
+    get_effective_gemini_keys,
+    get_effective_gemini_models,
+    get_effective_gee_credentials_json,
+    get_effective_gee_projects,
+    has_request_gee_overrides,
+)
 from app.schemas import (
     ApiKeysStatusResponse,
     UpdateApiKeysRequest,
@@ -140,21 +147,43 @@ def update_api_keys(request: Request, response: Response, body: UpdateApiKeysReq
     }
 
 
+def _enforce_verify_guards(request: Request) -> None:
+    """Enforce CSRF + Origin guards, allowing read-only browser key verification when enabled."""
+    settings = get_settings()
+    if settings.browser_keys_enabled:
+        if (request.headers.get("x-uhi-requested-with") or "").strip().lower() != "fetch":
+            raise HTTPException(
+                status_code=403,
+                detail="Missing required CSRF protection header (X-UHI-Requested-With).",
+            )
+        if not is_allowed_origin(request, settings.cors_origin_list()):
+            raise HTTPException(
+                status_code=403,
+                detail="Origin is not allowed to verify API key configuration.",
+            )
+        return
+    _enforce_mutating_guards(request)
+
+
 @router.post("/api/keys/verify", response_model=VerifyApiKeysResponse)
 @limiter.limit("6/minute")
 async def verify_api_keys(request: Request, response: Response):
     """Run non-destructive live connectivity checks for configured primary & fallback credentials."""
     _apply_no_store(response)
-    _enforce_mutating_guards(request)
+    _enforce_verify_guards(request)
 
-    settings = get_settings()
+    effective_gemini = dict(get_effective_gemini_keys())
+    primary_model, _ = get_effective_gemini_models()
+    effective_gee = dict(get_effective_gee_projects())
+    gee_creds_json = get_effective_gee_credentials_json()
+    is_request_gee = has_request_gee_overrides()
     results: list[dict[str, str]] = []
 
-    for field_id, env_var, raw_key in (
-        ("gemini_api_key", "GEMINI_API_KEY", settings.gemini_api_key),
-        ("gemini_fallback_api_key", "GEMINI_FALLBACK_API_KEY", settings.gemini_fallback_api_key),
+    for field_id, env_var, slot_key in (
+        ("gemini_api_key", "GEMINI_API_KEY", "primary"),
+        ("gemini_fallback_api_key", "GEMINI_FALLBACK_API_KEY", "fallback"),
     ):
-        clean_key = (raw_key or "").strip()
+        clean_key = (effective_gemini.get(slot_key) or "").strip()
         if not clean_key:
             results.append(
                 {
@@ -165,7 +194,7 @@ async def verify_api_keys(request: Request, response: Response):
                 }
             )
         else:
-            ok, msg = await asyncio.to_thread(verify_gemini_key, clean_key, settings.gemini_model)
+            ok, msg = await asyncio.to_thread(verify_gemini_key, clean_key, primary_model)
             results.append(
                 {
                     "id": field_id,
@@ -176,11 +205,11 @@ async def verify_api_keys(request: Request, response: Response):
             )
 
     gee_checked = False
-    for field_id, env_var, raw_proj in (
-        ("gee_project", "GEE_PROJECT", settings.gee_project),
-        ("gee_fallback_project", "GEE_FALLBACK_PROJECT", settings.gee_fallback_project),
+    for field_id, env_var, slot_key in (
+        ("gee_project", "GEE_PROJECT", "primary"),
+        ("gee_fallback_project", "GEE_FALLBACK_PROJECT", "fallback"),
     ):
-        clean_proj = (raw_proj or "").strip()
+        clean_proj = (effective_gee.get(slot_key) or "").strip()
         if not clean_proj:
             results.append(
                 {
@@ -192,7 +221,10 @@ async def verify_api_keys(request: Request, response: Response):
             )
         else:
             gee_checked = True
-            ok, msg = await asyncio.to_thread(verify_gee_project, clean_proj)
+            if gee_creds_json:
+                ok, msg = await asyncio.to_thread(verify_gee_project, clean_proj, gee_creds_json)
+            else:
+                ok, msg = await asyncio.to_thread(verify_gee_project, clean_proj)
             results.append(
                 {
                     "id": field_id,
@@ -202,7 +234,7 @@ async def verify_api_keys(request: Request, response: Response):
                 }
             )
 
-    if gee_checked:
+    if gee_checked and not is_request_gee:
         reset_initialized_gee_project()
         reset_gee_circuit_breaker()
 

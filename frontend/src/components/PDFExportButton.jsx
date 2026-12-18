@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { downloadPdfReport, getExportUrl } from '../api/uhiService'
+import { downloadExportFile, downloadPdfReport, getExportUrl } from '../api/uhiService'
+import { hasAnyBrowserApiKeys } from '../utils/apiKeysStorage'
 
 /**
  * Scientific data export toolbar: GeoJSON, CSV, server-generated vector PDF report, and clean Print.
@@ -79,12 +80,32 @@ export default function PDFExportButton({ city, seasonalYear = null, scenario = 
         ? '✅ PDF SAVED'
         : '📄 DOWNLOAD PDF'
 
+  const handleDirectExport = async (e, format) => {
+    if (!hasAnyBrowserApiKeys()) return
+    e.preventDefault()
+    const res = await downloadExportFile(format, city)
+    if (res.error || !res.blob) {
+      setPdfStatus('error')
+      setPdfError(res.message || `Could not download ${format.toUpperCase()} export.`)
+      return
+    }
+    const blobUrl = URL.createObjectURL(res.blob)
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = res.filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000)
+  }
+
   return (
     <div className="no-print" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <a
           href={getExportUrl('geojson', city)}
           download
+          onClick={(e) => handleDirectExport(e, 'geojson')}
           className="btn-accent"
           style={{ textDecoration: 'none', padding: '8px 12px', fontSize: 10 }}
         >
@@ -93,6 +114,7 @@ export default function PDFExportButton({ city, seasonalYear = null, scenario = 
         <a
           href={getExportUrl('csv', city)}
           download
+          onClick={(e) => handleDirectExport(e, 'csv')}
           className="btn-accent"
           style={{ textDecoration: 'none', padding: '8px 12px', fontSize: 10 }}
         >

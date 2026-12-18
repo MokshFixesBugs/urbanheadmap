@@ -1,9 +1,25 @@
 import axios from 'axios'
+import { buildBrowserKeyHeaders } from '../utils/apiKeysStorage'
 
 const api = axios.create({
   baseURL: '/api',
   timeout: 90000,
 })
+
+api.interceptors.request.use((config) => {
+  const keyHeaders = buildBrowserKeyHeaders()
+  if (Object.keys(keyHeaders).length > 0) {
+    config.headers = config.headers || {}
+    for (const [k, v] of Object.entries(keyHeaders)) {
+      config.headers[k] = v
+    }
+  }
+  return config
+})
+
+const isLocalHost = () =>
+  typeof window !== 'undefined' &&
+  ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname)
 
 const handleError = (err) => {
   const aborted = Boolean(
@@ -19,7 +35,9 @@ const handleError = (err) => {
         err?.code === 'ERR_NETWORK')
   )
   const fallbackMsg = backendUnavailable
-    ? 'Backend API (http://127.0.0.1:5000) is starting or offline. Start it via run.bat start.'
+    ? isLocalHost()
+      ? 'Backend API (http://127.0.0.1:5000) is starting or offline. Start it via run.bat start.'
+      : 'Backend API is temporarily unavailable. Please retry in a moment.'
     : 'Network error'
   return {
     error: true,
@@ -89,11 +107,137 @@ export const analyzeCity = async (city, forceRefresh = false, opts = {}) => {
   }
 }
 
+async function analyzeCityStreamFetch(url, keyHeaders, city, onProgress, { signal, forceRefresh, timeoutMs }) {
+  const controller = new AbortController()
+  let timedOut = false
+  let timeoutId = null
+
+  const onOuterAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) {
+      return { error: true, aborted: true, message: 'Cancelled' }
+    }
+    signal.addEventListener('abort', onOuterAbort, { once: true })
+  }
+
+  timeoutId = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        ...keyHeaders,
+      },
+      signal: controller.signal,
+    })
+
+    if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+      return await analyzeCity(city, forceRefresh, { signal })
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    const dispatchFrame = (rawFrame) => {
+      const lines = rawFrame.split(/\r?\n/)
+      let eventType = 'message'
+      const dataLines = []
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart())
+        }
+      }
+      if (dataLines.length === 0) return null
+      const dataStr = dataLines.join('\n')
+      if (eventType === 'progress') {
+        try {
+          onProgress?.(JSON.parse(dataStr))
+        } catch {
+          // ignore malformed progress frame
+        }
+        return null
+      }
+      if (eventType === 'complete') {
+        try {
+          return JSON.parse(dataStr)
+        } catch {
+          return { error: true, message: 'Invalid satellite payload received.' }
+        }
+      }
+      if (eventType === 'error') {
+        try {
+          const parsed = JSON.parse(dataStr)
+          return { error: true, message: parsed.error || 'Analysis failed' }
+        } catch {
+          return { error: true, message: 'Analysis failed' }
+        }
+      }
+      return null
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done })
+        const frames = buffer.split(/\r?\n\r?\n/)
+        buffer = frames.pop() || ''
+        for (const frame of frames) {
+          const result = dispatchFrame(frame)
+          if (result !== null) {
+            reader.cancel().catch(() => {})
+            return result
+          }
+        }
+      }
+      if (done) {
+        if (buffer.trim()) {
+          const result = dispatchFrame(buffer)
+          if (result !== null) return result
+        }
+        break
+      }
+    }
+
+    return await analyzeCity(city, forceRefresh, { signal })
+  } catch (err) {
+    if (timedOut) {
+      return { error: true, message: 'Analysis stream timed out.' }
+    }
+    if (signal?.aborted || err?.name === 'AbortError') {
+      return { error: true, aborted: true, message: 'Cancelled' }
+    }
+    return await analyzeCity(city, forceRefresh, { signal })
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId)
+    if (signal) signal.removeEventListener('abort', onOuterAbort)
+  }
+}
+
 export const analyzeCityStream = (
   city,
   onProgress,
   { signal, forceRefresh = false, timeoutMs = 90000 } = {}
 ) => {
+  const params = new URLSearchParams({ city })
+  if (forceRefresh) params.set('force_refresh', 'true')
+  const url = `/api/analyze/stream?${params.toString()}`
+
+  const keyHeaders = buildBrowserKeyHeaders()
+  if (Object.keys(keyHeaders).length > 0 && typeof fetch === 'function') {
+    return analyzeCityStreamFetch(url, keyHeaders, city, onProgress, {
+      signal,
+      forceRefresh,
+      timeoutMs,
+    })
+  }
+
   if (typeof window === 'undefined' || typeof window.EventSource === 'undefined') {
     return analyzeCity(city, forceRefresh, { signal })
   }
@@ -104,9 +248,6 @@ export const analyzeCityStream = (
       return
     }
 
-    const params = new URLSearchParams({ city })
-    if (forceRefresh) params.set('force_refresh', 'true')
-    const url = `/api/analyze/stream?${params.toString()}`
     const es = new window.EventSource(url)
     let settled = false
     let timeoutId = null
@@ -236,6 +377,30 @@ export const getGeminiSuggestions = async (
 
 export const getExportUrl = (format, city) =>
   `/api/export/${format}?city=${encodeURIComponent(city)}`
+
+export const downloadExportFile = async (format, city, { signal } = {}) => {
+  try {
+    const res = await api.get(`/export/${format}`, {
+      params: { city },
+      responseType: 'blob',
+      timeout: 90000,
+      signal,
+    })
+    const ext = format === 'geojson' ? 'geojson' : 'csv'
+    const fallbackSlug =
+      String(city || 'city')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || 'city'
+    const headerVal = res.headers?.['content-disposition']
+    const match = typeof headerVal === 'string' ? headerVal.match(/filename="?([^";\r\n]+)"?/i) : null
+    const filename = match?.[1]?.trim() || `uhi_${fallbackSlug}.${ext}`
+    return { error: false, blob: res.data, filename }
+  } catch (err) {
+    return handleError(err)
+  }
+}
 
 export const getPdfReportUrl = (
   city,

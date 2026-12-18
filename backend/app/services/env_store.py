@@ -20,6 +20,14 @@ from app.config import (
     get_env_file_path,
     get_settings,
 )
+from app.request_keys import (
+    get_effective_gemini_keys,
+    get_effective_gemini_models,
+    get_effective_gee_credentials_json,
+    get_effective_gee_projects,
+    get_request_key_overrides,
+    has_request_gemini_overrides,
+)
 from app.services.gemini_service import get_gemini_runtime_status, reset_gemini_runtime_status
 from app.services.satellite.factory import get_gee_status, reset_gee_circuit_breaker
 from app.services.satellite.gee_provider import reset_initialized_gee_project
@@ -357,6 +365,42 @@ def update_managed_keys(updates: dict[str, str]) -> dict[str, Any]:
     }
 
 
+_GEE_CREDENTIALS_BROWSER_SPEC = KeySlotSpec(
+    id="gee_credentials_json",
+    env_var="GEE_CREDENTIALS_JSON",
+    service="gee",
+    role="credentials",
+    label="Google Earth Engine Credentials JSON (Optional)",
+    description="GCP Service Account JSON or Earth Engine OAuth JSON (~/.config/earthengine/credentials). Stored in your browser only and sent over HTTPS for live Landsat/MODIS/WorldCover telemetry.",
+    required=False,
+    secret=True,
+    masked=True,
+    used_by=("/api/analyze", "/api/analyze/stream", "/api/trend", "/api/seasonal", "/api/inspect"),
+    docs_url="https://developers.google.com/earth-engine/guides/service_account",
+    docs_label="Service Account Docs",
+    guide_url="https://developers.google.com/earth-engine/guides/auth",
+)
+
+
+def _mask_credentials_preview(raw_json: str) -> Optional[str]:
+    clean = (raw_json or "").strip()
+    if not clean:
+        return None
+    try:
+        import json as _json
+        parsed = _json.loads(clean)
+        if isinstance(parsed, dict):
+            if parsed.get("type") == "service_account" and parsed.get("client_email"):
+                local = str(parsed["client_email"]).split("@", 1)[0]
+                tail = local[-4:] if len(local) >= 4 else local
+                return f"SA ••••{tail}"
+            if parsed.get("refresh_token"):
+                return "OAuth ••••JSON"
+    except Exception:
+        pass
+    return mask_secret(clean)
+
+
 def get_keys_status_snapshot(
     *,
     writable: bool,
@@ -368,20 +412,34 @@ def get_keys_status_snapshot(
     env_path = get_env_file_path()
     env_file_present = env_path.exists()
     file_values = dotenv_values(env_path) if env_file_present else {}
+    overrides = get_request_key_overrides()
+
+    active_specs: list[KeySlotSpec] = list(KEY_SPECS)
+    if settings.browser_keys_enabled:
+        active_specs.append(_GEE_CREDENTIALS_BROWSER_SPEC)
 
     slots: list[dict[str, Any]] = []
-    for spec in KEY_SPECS:
-        raw_val = (getattr(settings, spec.id, "") or "").strip()
+    for spec in active_specs:
+        browser_val = (getattr(overrides, spec.id, "") or "").strip() if overrides else ""
+        server_val = (getattr(settings, spec.id, "") or "").strip()
+        raw_val = browser_val or server_val
         if not raw_val and spec.default_value:
             raw_val = spec.default_value
 
         file_val = (file_values.get(spec.env_var) or "").strip()
-        if not raw_val:
+        if browser_val:
+            source = "browser"
+        elif not raw_val:
             source = "unset"
         elif file_val == raw_val:
             source = "env_file"
         else:
             source = "environment"
+
+        if spec.id == "gee_credentials_json":
+            preview = _mask_credentials_preview(raw_val) if raw_val else None
+        else:
+            preview = mask_secret(raw_val) if spec.masked else None
 
         slots.append(
             {
@@ -394,7 +452,7 @@ def get_keys_status_snapshot(
                 "required": spec.required,
                 "secret": spec.secret,
                 "configured": bool(raw_val),
-                "masked_preview": mask_secret(raw_val) if spec.masked else None,
+                "masked_preview": preview,
                 "value": None if spec.masked else raw_val,
                 "source": source,
                 "used_by": list(spec.used_by),
@@ -406,16 +464,22 @@ def get_keys_status_snapshot(
 
     gee = get_gee_status()
     gemini_rt = get_gemini_runtime_status()
-    gemini_primary = bool((settings.gemini_api_key or "").strip())
-    gemini_fallback = bool((settings.gemini_fallback_api_key or "").strip())
-    gee_primary = bool((settings.gee_project or "").strip())
-    gee_fallback = bool((settings.gee_fallback_project or "").strip())
+    effective_gemini = dict(get_effective_gemini_keys())
+    primary_model, fallback_model = get_effective_gemini_models()
+    effective_gee = dict(get_effective_gee_projects())
+    gemini_primary = "primary" in effective_gemini
+    gemini_fallback = "fallback" in effective_gemini
+    gee_primary = "primary" in effective_gee
+    gee_fallback = "fallback" in effective_gee
+    # Ensure credentials JSON presence is accounted for cleanly
+    _ = get_effective_gee_credentials_json()
 
     return {
         "writable": writable,
         "write_block_reason": write_block_reason,
         "requires_admin_token": requires_admin_token,
         "env_file_present": env_file_present,
+        "browser_keys_enabled": bool(settings.browser_keys_enabled),
         "recommended_gemini_models": list(RECOMMENDED_GEMINI_MODELS),
         "keys": slots,
         "keyless_services": [dict(item) for item in KEYLESS_SERVICES],
@@ -427,10 +491,9 @@ def get_keys_status_snapshot(
             "gemini_configured": gemini_primary or gemini_fallback,
             "gemini_primary_configured": gemini_primary,
             "gemini_fallback_configured": gemini_fallback,
-            "gemini_active_slot": gemini_rt.get("active_slot"),
-            "gemini_model": (settings.gemini_model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
-            "gemini_fallback_model": (settings.gemini_fallback_model or DEFAULT_GEMINI_FALLBACK_MODEL).strip()
-            or DEFAULT_GEMINI_FALLBACK_MODEL,
+            "gemini_active_slot": None if has_request_gemini_overrides() else gemini_rt.get("active_slot"),
+            "gemini_model": primary_model,
+            "gemini_fallback_model": fallback_model,
             "gee_configured": gee["gee_configured"],
             "gee_primary_configured": gee_primary,
             "gee_fallback_configured": gee_fallback,

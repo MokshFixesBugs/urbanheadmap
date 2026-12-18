@@ -3,11 +3,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
 import threading
 from typing import Optional
 
 import ee
+from google.oauth2 import credentials as oauth_credentials
+from google.oauth2 import service_account
 
 from app.services.analytics import (
     LIANG_OLI_BANDS,
@@ -31,8 +35,10 @@ from app.services.geocoding import reverse_geocode, slugify_city
 
 logger = logging.getLogger("uhi.gee")
 
-_gee_lock = threading.Lock()
+_gee_lock = threading.RLock()
+_gee_session_lock = threading.RLock()
 _initialized_project: Optional[str] = None
+_initialized_cred_hash: str = ""
 
 _WORLDCOVER_NAMES = {
     10: "Tree cover",
@@ -60,26 +66,79 @@ _ZONE_ID_TO_NAME = {
 
 def reset_initialized_gee_project() -> None:
     """Clear cached Earth Engine initialized project so runtime key updates take effect."""
-    global _initialized_project
+    global _initialized_project, _initialized_cred_hash
     with _gee_lock:
         _initialized_project = None
+        _initialized_cred_hash = ""
 
 
-def initialize_gee(project_id: str) -> None:
+def build_gee_credentials(credentials_json: str, project_id: str = ""):
+    """Build Google OAuth2 or Service Account credentials from JSON text for Earth Engine."""
+    clean_json = (credentials_json or "").strip()
+    if not clean_json:
+        raise ValueError("Empty GEE credentials JSON.")
+
+    info = json.loads(clean_json)
+    if not isinstance(info, dict):
+        raise ValueError("GEE credentials JSON must be a JSON object.")
+
+    if info.get("type") == "service_account":
+        return service_account.Credentials.from_service_account_info(
+            info,
+            scopes=ee.oauth.SCOPES,
+        )
+
+    refresh_token = info.get("refresh_token")
+    if refresh_token:
+        quota_project = (
+            info.get("project")
+            or info.get("quota_project_id")
+            or (project_id or "").strip()
+            or None
+        )
+        return oauth_credentials.Credentials(
+            None,
+            refresh_token=refresh_token,
+            token_uri=ee.oauth.TOKEN_URI,
+            client_id=info.get("client_id") or ee.oauth.CLIENT_ID,
+            client_secret=info.get("client_secret") or ee.oauth.CLIENT_SECRET,
+            scopes=info.get("scopes") or ee.oauth.SCOPES,
+            quota_project_id=quota_project,
+        )
+
+    raise ValueError(
+        "Unsupported GEE credentials JSON: expected a GCP Service Account JSON or Earth Engine OAuth JSON."
+    )
+
+
+def initialize_gee(project_id: str, credentials_json: str = "") -> None:
     """Thread-safe Earth Engine initialization against a configured Cloud Project."""
-    global _initialized_project
+    global _initialized_project, _initialized_cred_hash
     clean_proj = (project_id or "").strip()
+    clean_creds = (credentials_json or "").strip()
     if not clean_proj:
         raise RuntimeError("GEE_PROJECT is not configured in backend/.env.")
 
+    cred_hash = (
+        hashlib.sha256(clean_creds.encode("utf-8")).hexdigest()[:16]
+        if clean_creds
+        else ""
+    )
+
     with _gee_lock:
-        if _initialized_project == clean_proj:
+        if _initialized_project == clean_proj and _initialized_cred_hash == cred_hash:
             return
         try:
-            ee.Initialize(project=clean_proj)
+            if clean_creds:
+                creds = build_gee_credentials(clean_creds, clean_proj)
+                ee.Initialize(credentials=creds, project=clean_proj)
+            else:
+                ee.Initialize(project=clean_proj)
             _initialized_project = clean_proj
+            _initialized_cred_hash = cred_hash
         except Exception as exc:
             _initialized_project = None
+            _initialized_cred_hash = ""
             raise RuntimeError(f"GEE initialization failed for project '{clean_proj}': {exc}") from exc
 
 
@@ -252,9 +311,16 @@ class LiveGEEProvider:
 
     mode = "live_gee"
 
-    def __init__(self, project_id: str):
+    def __init__(self, project_id: str, credentials_json: str = ""):
         self.project_id = project_id
-        initialize_gee(project_id)
+        self.credentials_json = (credentials_json or "").strip()
+        self._init_ee()
+
+    def _init_ee(self) -> None:
+        if self.credentials_json:
+            initialize_gee(self.project_id, self.credentials_json)
+        else:
+            initialize_gee(self.project_id)
 
     def mint_tile_urls(
         self,
@@ -267,7 +333,28 @@ class LiveGEEProvider:
         max_cloud_cover: int = 35,
     ) -> dict[str, Optional[str]]:
         """Concurrently mint fresh Earth Engine getMapId tile URLs for all thermal & spectral layers."""
-        initialize_gee(self.project_id)
+        with _gee_session_lock:
+            return self._mint_tile_urls_locked(
+                city_info,
+                lst_min,
+                lst_max,
+                rural_lst,
+                date_start,
+                date_end,
+                max_cloud_cover=max_cloud_cover,
+            )
+
+    def _mint_tile_urls_locked(
+        self,
+        city_info: dict,
+        lst_min: float,
+        lst_max: float,
+        rural_lst: float,
+        date_start: str,
+        date_end: str,
+        max_cloud_cover: int = 35,
+    ) -> dict[str, Optional[str]]:
+        self._init_ee()
         geometry = _bbox_to_geometry(city_info["bbox"])
         rural_ring = geometry.buffer(10_000)
         end_excl = next_day_iso(date_end)
@@ -334,7 +421,11 @@ class LiveGEEProvider:
         return urls
 
     def analyze_city(self, city_info: dict) -> dict:
-        initialize_gee(self.project_id)
+        with _gee_session_lock:
+            return self._analyze_city_locked(city_info)
+
+    def _analyze_city_locked(self, city_info: dict) -> dict:
+        self._init_ee()
         bbox = city_info["bbox"]
         lat_c = float(city_info["lat"])
         lng_c = float(city_info["lng"])
@@ -786,7 +877,11 @@ class LiveGEEProvider:
         }
 
     def get_historical_trend(self, city_info: dict, years: list[int] | None = None) -> dict:
-        initialize_gee(self.project_id)
+        with _gee_session_lock:
+            return self._get_historical_trend_locked(city_info, years=years)
+
+    def _get_historical_trend_locked(self, city_info: dict, years: list[int] | None = None) -> dict:
+        self._init_ee()
         lat_c, lng_c = float(city_info["lat"]), float(city_info["lng"])
         if years is None:
             years = default_trend_years(lat_c, lng_c)
@@ -874,7 +969,11 @@ class LiveGEEProvider:
         }
 
     def get_seasonal_data(self, city_info: dict, year: int = 2024) -> dict:
-        initialize_gee(self.project_id)
+        with _gee_session_lock:
+            return self._get_seasonal_data_locked(city_info, year=year)
+
+    def _get_seasonal_data_locked(self, city_info: dict, year: int = 2024) -> dict:
+        self._init_ee()
         lat_c = float(city_info["lat"])
         lng_c = float(city_info["lng"])
         geometry = _bbox_to_geometry(city_info["bbox"])
@@ -973,7 +1072,17 @@ class LiveGEEProvider:
         lng: float,
         context: Optional[dict | float] = None,
     ) -> dict:
-        initialize_gee(self.project_id)
+        with _gee_session_lock:
+            return self._inspect_point_locked(city_info, lat, lng, context=context)
+
+    def _inspect_point_locked(
+        self,
+        city_info: dict,
+        lat: float,
+        lng: float,
+        context: Optional[dict | float] = None,
+    ) -> dict:
+        self._init_ee()
         if isinstance(context, dict) and context.get("rural_lst") is not None:
             rural_baseline = float(context["rural_lst"])
         elif isinstance(context, (int, float)):

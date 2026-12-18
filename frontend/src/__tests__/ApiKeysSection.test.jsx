@@ -418,4 +418,100 @@ describe('ApiKeysSection', () => {
     expect(manualSpy).toHaveBeenCalledTimes(2)
     expect(onManualRecover).toHaveBeenCalledTimes(1)
   })
+
+  it('supports Browser BYOK mode: saves to localStorage, verifies remotely, and clears keys without calling PUT /api/keys', async () => {
+    const browserSnapshot = (configuredGemini = false) =>
+      buildSnapshot({
+        writable: false,
+        browser_keys_enabled: true,
+        write_block_reason: 'Remote API key updates are blocked.',
+        keys: [
+          ...buildSnapshot().keys.map((k) =>
+            k.id === 'gemini_api_key'
+              ? {
+                  ...k,
+                  configured: configuredGemini,
+                  masked_preview: configuredGemini ? '••••••••5678' : null,
+                  source: configuredGemini ? 'browser' : 'unset',
+                }
+              : k
+          ),
+          {
+            id: 'gee_credentials_json',
+            env_var: 'GEE_CREDENTIALS_JSON',
+            service: 'gee',
+            role: 'credentials',
+            label: 'Google Earth Engine Credentials JSON (Optional)',
+            description: 'Service account or OAuth JSON.',
+            required: false,
+            secret: true,
+            configured: false,
+            masked_preview: null,
+            value: null,
+            source: 'unset',
+            used_by: ['/api/analyze'],
+            docs_url: 'https://developers.google.com/earth-engine/guides/service_account',
+          },
+        ],
+        summary: {
+          ...buildSnapshot().summary,
+          gemini_configured: configuredGemini,
+          gemini_primary_configured: configuredGemini,
+        },
+      })
+
+    const getSpy = vi
+      .spyOn(uhiService, 'getApiKeysStatus')
+      .mockResolvedValueOnce(browserSnapshot(false))
+      .mockResolvedValueOnce(browserSnapshot(true))
+      .mockResolvedValueOnce(browserSnapshot(false))
+    const updateSpy = vi.spyOn(uhiService, 'updateApiKeys')
+    const verifySpy = vi.spyOn(uhiService, 'verifyApiKeys').mockResolvedValue({
+      results: [
+        {
+          id: 'gemini_api_key',
+          env_var: 'GEMINI_API_KEY',
+          status: 'valid',
+          message: 'Verified (gemini-3.5-flash reachable)',
+        },
+      ],
+      summary: browserSnapshot(true).summary,
+    })
+    const onKeysUpdated = vi.fn()
+
+    render(<ApiKeysSection onKeysUpdated={onKeysUpdated} />)
+
+    await waitFor(() => {
+      expect(screen.getByText(/SAVED IN YOUR BROWSER · NEVER STORED ON SERVER/i)).toBeInTheDocument()
+    })
+
+    expect(screen.getByLabelText('Primary Gemini API Key')).not.toBeDisabled()
+    expect(screen.getByLabelText('Google Earth Engine Credentials JSON (Optional)')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Primary Gemini API Key'), {
+      target: { value: 'AIzaSyBrowserKeyTest5678' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /SAVE API KEYS/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Saved 1 setting\(s\) in your browser storage/i)).toBeInTheDocument()
+    })
+    expect(updateSpy).not.toHaveBeenCalled()
+    expect(window.localStorage.getItem('uhi_user_api_keys_v1')).toContain('AIzaSyBrowserKeyTest5678')
+    expect(screen.getByText(/••••••••5678 · browser storage/i)).toBeInTheDocument()
+    expect(onKeysUpdated).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: /VERIFY CONNECTIONS/i }))
+    await waitFor(() => {
+      expect(verifySpy).toHaveBeenCalledWith({ adminToken: '' })
+    })
+    expect(screen.getByText(/Verified \(gemini-3\.5-flash reachable\)/i)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /CLEAR ALL BROWSER KEYS/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Cleared all saved API keys from your browser storage/i)).toBeInTheDocument()
+    })
+    expect(window.localStorage.getItem('uhi_user_api_keys_v1')).toBeNull()
+    expect(getSpy).toHaveBeenCalledTimes(3)
+  })
 })

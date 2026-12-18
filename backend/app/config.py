@@ -38,6 +38,7 @@ class Settings(BaseSettings):
 
     gee_project: str = ""
     gee_fallback_project: str = ""
+    gee_credentials_json: str = ""
     data_mode: Literal["auto", "gee", "fallback"] = "auto"
     gemini_api_key: str = ""
     gemini_fallback_api_key: str = ""
@@ -46,6 +47,8 @@ class Settings(BaseSettings):
     api_keys_ui_enabled: bool = True
     api_keys_admin_token: str = ""
     api_keys_allow_remote: bool = False
+    browser_keys_enabled: bool = False
+    frontend_dist_dir: str = ""
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     cache_db_path: str = "data/uhi_cache.db"
     cache_max_entries: int = 5_000
@@ -91,6 +94,15 @@ class Settings(BaseSettings):
         p = Path(self.cache_db_path)
         if not p.is_absolute():
             p = BACKEND_DIR / p
+        return p
+
+    def resolved_frontend_dist_path(self) -> Path | None:
+        raw = (self.frontend_dist_dir or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            p = (BACKEND_DIR / p).resolve()
         return p
 
 

@@ -11,7 +11,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
@@ -19,6 +20,11 @@ from app import __version__
 from app.cache import get_cache
 from app.config import get_settings
 from app.limiter import sync_limiter_config
+from app.request_keys import (
+    extract_request_key_overrides,
+    reset_request_key_overrides,
+    set_request_key_overrides,
+)
 from app.routers import advisory, analysis, export, geocode, health, keys, mitigation
 from app.services.security import redact_secrets, scrub_validation_errors
 from app.services.weather import close_weather_clients
@@ -67,6 +73,8 @@ class StructuredLoggingMiddleware:
                 if path.startswith("/api/keys") and b"cache-control" not in existing:
                     headers.append((b"cache-control", b"no-store, no-cache, must-revalidate"))
                     headers.append((b"pragma", b"no-cache"))
+                elif path.startswith("/assets/") and b"cache-control" not in existing:
+                    headers.append((b"cache-control", b"public, max-age=31536000, immutable"))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -85,6 +93,38 @@ class StructuredLoggingMiddleware:
                     }
                 )
             )
+
+
+class RequestKeyContextMiddleware:
+    """Pure ASGI middleware binding request-scoped browser BYOK headers to ContextVar."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if not get_settings().browser_keys_enabled:
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers: dict[str, str] = {}
+        for k, v in scope.get("headers") or ():
+            try:
+                key_str = k.decode("latin-1").lower()
+                if key_str.startswith("x-uhi-"):
+                    raw_headers[key_str] = v.decode("latin-1")
+            except Exception:
+                continue
+
+        overrides = extract_request_key_overrides(raw_headers) if raw_headers else None
+        token = set_request_key_overrides(overrides)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_request_key_overrides(token)
 
 
 @asynccontextmanager
@@ -112,6 +152,8 @@ def create_app() -> FastAPI:
     app.state.limiter = limiter
 
     # Starlette executes middlewares in LIFO order: last added is outermost.
+    app.add_middleware(RequestKeyContextMiddleware)
+
     if settings.rate_limit_enabled:
         app.add_middleware(SlowAPIMiddleware)
 
@@ -157,6 +199,31 @@ def create_app() -> FastAPI:
     app.include_router(mitigation.router)
     app.include_router(advisory.router)
     app.include_router(export.router)
+
+    dist_dir = settings.resolved_frontend_dist_path()
+    if dist_dir is not None and (dist_dir / "index.html").is_file():
+        dist_root = dist_dir.resolve()
+        assets_dir = dist_root / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+        @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        @limiter.exempt
+        async def serve_spa(request: Request, full_path: str):
+            clean_path = full_path.lstrip("/")
+            if clean_path == "api" or clean_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            if clean_path:
+                try:
+                    candidate = (dist_root / clean_path).resolve()
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
+                        return FileResponse(candidate)
+                except (OSError, ValueError):
+                    pass
+            return FileResponse(
+                dist_root / "index.html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     return app
 

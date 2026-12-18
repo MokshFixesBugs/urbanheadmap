@@ -9,6 +9,7 @@ from typing import Any, Optional
 from fastapi import Request
 
 from app.config import get_settings
+from app.request_keys import get_request_secret_values
 
 _KEY_PARAM_RE = re.compile(r"([?&](?:api_?key|key)=)[^&\s'\"]+", re.IGNORECASE)
 _GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
@@ -38,11 +39,13 @@ def redact_secrets(message: Any, *extra_secrets: str) -> str:
             settings.gemini_fallback_api_key,
             settings.gee_project,
             settings.gee_fallback_project,
+            settings.gee_credentials_json,
             settings.api_keys_admin_token,
         ):
             clean = (candidate or "").strip()
             if clean:
                 secrets.append(clean)
+        secrets.extend(get_request_secret_values())
     except Exception:
         pass
 

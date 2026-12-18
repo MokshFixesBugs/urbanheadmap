@@ -7,6 +7,11 @@ import time
 from typing import Optional
 
 from app.config import get_settings
+from app.request_keys import (
+    get_effective_gee_credentials_json,
+    get_effective_gee_projects,
+    has_request_gee_overrides,
+)
 from app.services.satellite.fallback_provider import FallbackSatelliteProvider
 from app.services.satellite.gee_provider import LiveGEEProvider, initialize_gee
 from app.services.security import redact_secrets
@@ -36,13 +41,27 @@ def _sanitize_gee_error(exc: Exception) -> str:
     return "GEE initialization failed (check Earth Engine credentials)"
 
 
-def verify_gee_project(project_id: str) -> tuple[bool, str]:
+def _init_gee_with_optional_creds(project_id: str, credentials_json: str = "") -> None:
+    if credentials_json:
+        initialize_gee(project_id, credentials_json)
+    else:
+        initialize_gee(project_id)
+
+
+def _build_live_provider(project_id: str, credentials_json: str = "") -> LiveGEEProvider:
+    if credentials_json:
+        return LiveGEEProvider(project_id, credentials_json)
+    return LiveGEEProvider(project_id)
+
+
+def verify_gee_project(project_id: str, credentials_json: str = "") -> tuple[bool, str]:
     """Verify Earth Engine initialization against a specific Cloud Project ID."""
     clean_proj = (project_id or "").strip()
+    clean_creds = (credentials_json or "").strip()
     if not clean_proj:
         return False, "GEE project ID is not configured."
     try:
-        initialize_gee(clean_proj)
+        _init_gee_with_optional_creds(clean_proj, clean_creds)
         return True, "Earth Engine initialized successfully."
     except Exception as exc:
         return False, _sanitize_gee_error(exc)
@@ -56,18 +75,22 @@ def get_satellite_provider():
     if settings.data_mode == "fallback":
         return FallbackSatelliteProvider(reason="forced_fallback")
 
-    projects = settings.gee_projects()
+    projects = get_effective_gee_projects()
+    creds_json = get_effective_gee_credentials_json()
+    is_request_override = has_request_gee_overrides()
+
     if settings.data_mode == "gee":
         if not projects:
             raise RuntimeError("DATA_MODE=gee requires GEE_PROJECT to be set in backend/.env.")
         last_exc: Exception | None = None
         for slot, project_id in projects:
             try:
-                provider = LiveGEEProvider(project_id)
-                with _gee_state_lock:
-                    _last_gee_error = None
-                    _last_gee_fail_ts = 0.0
-                    _active_gee_slot = slot
+                provider = _build_live_provider(project_id, creds_json)
+                if not is_request_override:
+                    with _gee_state_lock:
+                        _last_gee_error = None
+                        _last_gee_fail_ts = 0.0
+                        _active_gee_slot = slot
                 return provider
             except Exception as exc:
                 last_exc = exc
@@ -76,30 +99,34 @@ def get_satellite_provider():
                     slot,
                     redact_secrets(exc, project_id),
                 )
-        with _gee_state_lock:
-            _active_gee_slot = None
+        if not is_request_override:
+            with _gee_state_lock:
+                _active_gee_slot = None
         assert last_exc is not None
         raise last_exc
 
     # DATA_MODE == "auto"
     if not projects:
-        with _gee_state_lock:
-            _last_gee_error = "GEE_PROJECT is not configured in backend/.env"
-            _active_gee_slot = None
+        if not is_request_override:
+            with _gee_state_lock:
+                _last_gee_error = "GEE_PROJECT is not configured in backend/.env"
+                _active_gee_slot = None
         return FallbackSatelliteProvider(reason="gee_unconfigured")
 
-    with _gee_state_lock:
-        if _last_gee_fail_ts > 0.0 and (time.monotonic() - _last_gee_fail_ts) < _GEE_RETRY_COOLDOWN_S:
-            return FallbackSatelliteProvider(reason="gee_unavailable")
+    if not is_request_override:
+        with _gee_state_lock:
+            if _last_gee_fail_ts > 0.0 and (time.monotonic() - _last_gee_fail_ts) < _GEE_RETRY_COOLDOWN_S:
+                return FallbackSatelliteProvider(reason="gee_unavailable")
 
     last_exc = None
     for slot, project_id in projects:
         try:
-            provider = LiveGEEProvider(project_id)
-            with _gee_state_lock:
-                _last_gee_error = None
-                _last_gee_fail_ts = 0.0
-                _active_gee_slot = slot
+            provider = _build_live_provider(project_id, creds_json)
+            if not is_request_override:
+                with _gee_state_lock:
+                    _last_gee_error = None
+                    _last_gee_fail_ts = 0.0
+                    _active_gee_slot = slot
             return provider
         except Exception as exc:
             last_exc = exc
@@ -110,10 +137,11 @@ def get_satellite_provider():
             )
 
     sanitized = _sanitize_gee_error(last_exc or RuntimeError("GEE unavailable"))
-    with _gee_state_lock:
-        _last_gee_error = sanitized
-        _last_gee_fail_ts = time.monotonic()
-        _active_gee_slot = None
+    if not is_request_override:
+        with _gee_state_lock:
+            _last_gee_error = sanitized
+            _last_gee_fail_ts = time.monotonic()
+            _active_gee_slot = None
     return FallbackSatelliteProvider(reason="gee_unavailable")
 
 
@@ -121,7 +149,9 @@ def get_gee_status() -> dict:
     """Inspect current GEE readiness for /api/health without breaking or leaking credentials."""
     global _last_gee_error, _last_gee_fail_ts, _active_gee_slot
     settings = get_settings()
-    projects = settings.gee_projects()
+    projects = get_effective_gee_projects()
+    creds_json = get_effective_gee_credentials_json()
+    is_request_override = has_request_gee_overrides()
 
     if settings.data_mode == "fallback":
         return {
@@ -141,7 +171,7 @@ def get_gee_status() -> dict:
             "gee_error": "GEE_PROJECT is not configured in backend/.env",
         }
 
-    if settings.data_mode == "auto":
+    if settings.data_mode == "auto" and not is_request_override:
         with _gee_state_lock:
             if _last_gee_fail_ts > 0.0 and (time.monotonic() - _last_gee_fail_ts) < _GEE_RETRY_COOLDOWN_S:
                 return {
@@ -155,11 +185,12 @@ def get_gee_status() -> dict:
     last_exc: Exception | None = None
     for slot, project_id in projects:
         try:
-            initialize_gee(project_id)
-            with _gee_state_lock:
-                _last_gee_error = None
-                _last_gee_fail_ts = 0.0
-                _active_gee_slot = slot
+            _init_gee_with_optional_creds(project_id, creds_json)
+            if not is_request_override:
+                with _gee_state_lock:
+                    _last_gee_error = None
+                    _last_gee_fail_ts = 0.0
+                    _active_gee_slot = slot
             return {
                 "data_mode": "live_gee",
                 "gee_configured": True,
@@ -176,10 +207,11 @@ def get_gee_status() -> dict:
             )
 
     sanitized = _sanitize_gee_error(last_exc or RuntimeError("GEE initialization failed"))
-    with _gee_state_lock:
-        _last_gee_error = sanitized
-        _last_gee_fail_ts = time.monotonic()
-        _active_gee_slot = None
+    if not is_request_override:
+        with _gee_state_lock:
+            _last_gee_error = sanitized
+            _last_gee_fail_ts = time.monotonic()
+            _active_gee_slot = None
     return {
         "data_mode": "fallback_demo" if settings.data_mode == "auto" else "live_gee",
         "gee_configured": True,

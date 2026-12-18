@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getApiKeysStatus, updateApiKeys, verifyApiKeys } from '../api/uhiService'
+import {
+  clearAllBrowserApiKeys,
+  clearBrowserApiKey,
+  hasAnyBrowserApiKeys,
+  saveBrowserApiKeys,
+  validateBrowserKeyUpdates,
+} from '../utils/apiKeysStorage'
 
 const SECRET_FIELD_IDS = [
   'gemini_api_key',
   'gemini_fallback_api_key',
   'gee_project',
   'gee_fallback_project',
+  'gee_credentials_json',
 ]
 
 const EMPTY_DRAFTS = {
@@ -13,6 +21,7 @@ const EMPTY_DRAFTS = {
   gemini_fallback_api_key: '',
   gee_project: '',
   gee_fallback_project: '',
+  gee_credentials_json: '',
 }
 
 const DEFAULT_PROVIDER_LINKS = {
@@ -254,14 +263,50 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
   }, [drafts, modelDrafts, serverFallbackModel, serverPrimaryModel, statusData])
 
   const hasPendingChanges = Object.keys(pendingPayload).length > 0
-  const writable = statusData ? Boolean(statusData.writable) : false
+  const isBrowserMode = Boolean(statusData?.browser_keys_enabled) && !statusData?.writable
+  const writable = statusData ? Boolean(statusData.writable) || isBrowserMode : false
   const busy = saving || verifying || Boolean(clearingId)
+  const hasSavedBrowserKeys = isBrowserMode && hasAnyBrowserApiKeys()
 
   const handleSave = async (e) => {
     e.preventDefault()
     if (!hasPendingChanges || !writable || busy) return
     setSaving(true)
     setFeedback(null)
+
+    if (isBrowserMode) {
+      const check = validateBrowserKeyUpdates(pendingPayload)
+      if (!check.ok) {
+        setSaving(false)
+        setFeedback({ type: 'error', text: check.error || 'Invalid API key configuration.' })
+        return
+      }
+      const { saved } = saveBrowserApiKeys(check.normalized)
+      if (!saved) {
+        setSaving(false)
+        setFeedback({
+          type: 'error',
+          text: 'Could not save keys to browser storage (check private browsing / storage settings).',
+        })
+        return
+      }
+
+      const refreshed = await getApiKeysStatus()
+      setSaving(false)
+      setDrafts(EMPTY_DRAFTS)
+      setRevealed({})
+      setVerifyResults({})
+      if (!refreshed.error) {
+        applyServerSnapshot(refreshed)
+      }
+      const updatedCount = Object.keys(check.normalized).length
+      setFeedback({
+        type: 'ok',
+        text: `Saved ${updatedCount} setting(s) in your browser storage and synced live status.`,
+      })
+      onKeysUpdated?.()
+      return
+    }
 
     const res = await updateApiKeys(pendingPayload, { adminToken })
     setSaving(false)
@@ -284,6 +329,24 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
     setClearingId(slotId)
     setFeedback(null)
 
+    if (isBrowserMode) {
+      clearBrowserApiKey(slotId)
+      const refreshed = await getApiKeysStatus()
+      setClearingId('')
+      setDrafts((prev) => ({ ...prev, [slotId]: '' }))
+      setVerifyResults((prev) => {
+        const next = { ...prev }
+        delete next[slotId]
+        return next
+      })
+      if (!refreshed.error) {
+        applyServerSnapshot(refreshed)
+      }
+      setFeedback({ type: 'ok', text: `${label} removed from your browser storage.` })
+      onKeysUpdated?.()
+      return
+    }
+
     const res = await updateApiKeys({ [slotId]: '' }, { adminToken })
     setClearingId('')
 
@@ -303,12 +366,29 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
     onKeysUpdated?.()
   }
 
+  const handleClearAllBrowserKeys = async () => {
+    if (!isBrowserMode || busy) return
+    setClearingId('__all__')
+    setFeedback(null)
+    clearAllBrowserApiKeys()
+    const refreshed = await getApiKeysStatus()
+    setClearingId('')
+    setDrafts(EMPTY_DRAFTS)
+    setRevealed({})
+    setVerifyResults({})
+    if (!refreshed.error) {
+      applyServerSnapshot(refreshed)
+    }
+    setFeedback({ type: 'ok', text: 'Cleared all saved API keys from your browser storage.' })
+    onKeysUpdated?.()
+  }
+
   const handleVerify = async () => {
     if (!writable || busy) return
     setVerifying(true)
     setFeedback(null)
 
-    const res = await verifyApiKeys({ adminToken })
+    const res = await verifyApiKeys({ adminToken: isBrowserMode ? '' : adminToken })
     setVerifying(false)
 
     if (res.error) {
@@ -381,11 +461,13 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
     const isRevealed = Boolean(revealed[fieldId])
     const verifyItem = verifyResults[fieldId]
     const sourceLabel =
-      slot?.source === 'env_file'
-        ? 'backend/.env'
-        : slot?.source === 'environment'
-          ? 'process env'
-          : 'not set'
+      slot?.source === 'browser'
+        ? 'browser storage'
+        : slot?.source === 'env_file'
+          ? 'backend/.env'
+          : slot?.source === 'environment'
+            ? 'process env'
+            : 'not set'
 
     return (
       <div style={{ marginBottom: 15 }}>
@@ -623,8 +705,10 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
             </p>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
-            <span style={slotBadgeStyle('accent')}>
-              SAVED IN backend/.env · NEVER IN BROWSER STORAGE
+            <span style={slotBadgeStyle(isBrowserMode ? 'ok' : 'accent')}>
+              {isBrowserMode
+                ? 'SAVED IN YOUR BROWSER · NEVER STORED ON SERVER'
+                : 'SAVED IN backend/.env · NEVER IN BROWSER STORAGE'}
             </span>
             <button
               type="button"
@@ -710,17 +794,36 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
                 </li>
                 <li>Copy the Cloud Project ID (and an optional backup Project ID) into the fields below.</li>
                 <li>
-                  Authorize local credentials via <code className="mono" style={{ fontSize: 11 }}>earthengine authenticate</code> (
-                  <a
-                    href="https://developers.google.com/earth-engine/guides/auth"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="apikey-keyless-doc"
-                  >
-                    <span>Auth CLI Docs</span>
-                    <ExternalArrowIcon />
-                  </a>
-                  ).
+                  {isBrowserMode ? (
+                    <>
+                      Paste a GCP Service Account JSON or Earth Engine OAuth JSON into{' '}
+                      <strong style={{ color: 'var(--text-bright)' }}>GEE Credentials JSON</strong> below to enable live satellite data from your browser (
+                      <a
+                        href="https://developers.google.com/earth-engine/guides/service_account"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="apikey-keyless-doc"
+                      >
+                        <span>Service Account Docs</span>
+                        <ExternalArrowIcon />
+                      </a>
+                      ).
+                    </>
+                  ) : (
+                    <>
+                      Authorize local credentials via <code className="mono" style={{ fontSize: 11 }}>earthengine authenticate</code> (
+                      <a
+                        href="https://developers.google.com/earth-engine/guides/auth"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="apikey-keyless-doc"
+                      >
+                        <span>Auth CLI Docs</span>
+                        <ExternalArrowIcon />
+                      </a>
+                      ).
+                    </>
+                  )}
                 </li>
               </ol>
             </div>
@@ -730,7 +833,9 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
         {loading && (
           <div style={{ padding: '18px 0', fontFamily: 'Share Tech Mono, monospace', fontSize: 12, color: 'var(--dim)' }}>
             {retrying
-              ? 'Connecting to Backend API (http://127.0.0.1:5000)...'
+              ? typeof window !== 'undefined' && ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname)
+                ? 'Connecting to Backend API (http://127.0.0.1:5000)...'
+                : 'Connecting to UrbanHeat API...'
               : 'Loading API key configuration status...'}
           </div>
         )}
@@ -756,7 +861,11 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
             <div>
               <div>{loadError}</div>
               <div style={{ fontSize: 11, color: 'var(--dim)', marginTop: 4 }}>
-                Ensure the FastAPI backend is running on port 5000 (via <code className="mono">run.bat start</code>).
+                {typeof window !== 'undefined' && ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname) ? (
+                  <>Ensure the FastAPI backend is running on port 5000 (via <code className="mono">run.bat start</code>).</>
+                ) : (
+                  <>The API service may be waking up. Click Retry Connection in a few seconds.</>
+                )}
               </div>
             </div>
             <button
@@ -772,6 +881,25 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
 
         {!loading && statusData && (
           <form onSubmit={handleSave}>
+            {isBrowserMode && (
+              <div
+                role="status"
+                style={{
+                  marginBottom: 16,
+                  padding: '10px 12px',
+                  background: 'rgba(56,189,248,0.08)',
+                  borderLeft: '3px solid var(--accent)',
+                  borderRadius: 4,
+                  fontFamily: 'Share Tech Mono, monospace',
+                  fontSize: 11,
+                  color: 'var(--text)',
+                  lineHeight: 1.5,
+                }}
+              >
+                🔐 BROWSER BYOK MODE — Keys you enter are saved locally in this browser only and sent over HTTPS with your requests to fetch live Gemini AI &amp; Google Earth Engine data. Nothing is stored on the server.
+              </div>
+            )}
+
             {!writable && statusData.write_block_reason && (
               <div
                 role="status"
@@ -871,6 +999,12 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
                   {renderPortalBar(geeLinks, true)}
                   {renderSecretField('gee_project', 'my-gcp-earth-engine-project')}
                   {renderSecretField('gee_fallback_project', 'my-backup-gee-project')}
+                  {isBrowserMode &&
+                    slotsById.gee_credentials_json &&
+                    renderSecretField(
+                      'gee_credentials_json',
+                      'Paste GCP Service Account JSON or Earth Engine OAuth JSON'
+                    )}
                 </div>
 
                 <div style={{
@@ -887,26 +1021,46 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
                   <strong style={{ color: 'var(--accent)', fontFamily: 'Orbitron, monospace', fontSize: 10 }}>
                     AUTH NOTE ·{' '}
                   </strong>
-                  Earth Engine also requires host OAuth credentials via{' '}
-                  <code className="mono" style={{ fontSize: 11, color: 'var(--text-bright)' }}>
-                    earthengine authenticate
-                  </code>{' '}
-                  (
-                  <a
-                    href="https://developers.google.com/earth-engine/guides/auth"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="apikey-keyless-doc"
-                  >
-                    <span>Auth Docs</span>
-                    <ExternalArrowIcon />
-                  </a>
-                  ). If unset or unauthenticated, the platform runs in Scientific Fallback Demo Mode.
+                  {isBrowserMode ? (
+                    <>
+                      To stream live Landsat 8+9, MODIS, WorldCover &amp; GHSL telemetry in the cloud, add both your{' '}
+                      <strong style={{ color: 'var(--text-bright)' }}>GEE Project ID</strong> and a{' '}
+                      <strong style={{ color: 'var(--text-bright)' }}>GCP Service Account / OAuth JSON</strong> (
+                      <a
+                        href="https://developers.google.com/earth-engine/guides/service_account"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="apikey-keyless-doc"
+                      >
+                        <span>Service Account Guide</span>
+                        <ExternalArrowIcon />
+                      </a>
+                      ). Without credentials, UrbanHeat runs seamlessly in Scientific Fallback Demo Mode.
+                    </>
+                  ) : (
+                    <>
+                      Earth Engine also requires host OAuth credentials via{' '}
+                      <code className="mono" style={{ fontSize: 11, color: 'var(--text-bright)' }}>
+                        earthengine authenticate
+                      </code>{' '}
+                      (
+                      <a
+                        href="https://developers.google.com/earth-engine/guides/auth"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="apikey-keyless-doc"
+                      >
+                        <span>Auth Docs</span>
+                        <ExternalArrowIcon />
+                      </a>
+                      ). If unset or unauthenticated, the platform runs in Scientific Fallback Demo Mode.
+                    </>
+                  )}
                 </div>
               </div>
             </div>
 
-            {statusData.requires_admin_token && (
+            {statusData.requires_admin_token && !isBrowserMode && (
               <div style={{
                 marginTop: 16,
                 padding: 12,
@@ -965,12 +1119,25 @@ export default function ApiKeysSection({ onKeysUpdated, retryDelaysMs = DEFAULT_
                 >
                   {verifying ? 'VERIFYING...' : 'VERIFY CONNECTIONS'}
                 </button>
+                {hasSavedBrowserKeys && (
+                  <button
+                    type="button"
+                    className="btn-accent"
+                    disabled={busy}
+                    onClick={handleClearAllBrowserKeys}
+                    style={{ borderColor: 'rgba(239,68,68,0.45)', color: '#fca5a5' }}
+                  >
+                    {clearingId === '__all__' ? 'CLEARING...' : 'CLEAR ALL BROWSER KEYS'}
+                  </button>
+                )}
               </div>
 
               <span style={{ fontFamily: 'Share Tech Mono, monospace', fontSize: 10, color: 'var(--dim)' }}>
                 {hasPendingChanges
                   ? `${Object.keys(pendingPayload).length} pending change(s)`
-                  : 'All saved changes active in runtime'}
+                  : isBrowserMode
+                    ? 'Saved browser keys sent automatically with requests'
+                    : 'All saved changes active in runtime'}
               </span>
             </div>
 

@@ -372,7 +372,7 @@ class ApiKeySlotStatus(BaseModel):
     configured: bool
     masked_preview: Optional[str] = None
     value: Optional[str] = None
-    source: Literal["env_file", "environment", "unset"]
+    source: Literal["env_file", "environment", "browser", "unset"]
     used_by: list[str]
     docs_url: Optional[str] = None
     docs_label: Optional[str] = None
@@ -409,6 +409,7 @@ class ApiKeysStatusResponse(BaseModel):
     write_block_reason: Optional[str] = None
     requires_admin_token: bool
     env_file_present: bool
+    browser_keys_enabled: bool = False
     recommended_gemini_models: list[str]
     keys: list[ApiKeySlotStatus]
     keyless_services: list[KeylessServiceInfo]

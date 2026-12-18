@@ -12,6 +12,11 @@ from google.genai import types
 
 from app.cache import get_cache, make_key
 from app.config import get_settings
+from app.request_keys import (
+    get_effective_gemini_keys,
+    get_effective_gemini_models,
+    has_request_gemini_overrides,
+)
 from app.schemas import SuggestionsPayload
 from app.services.security import redact_secrets
 
@@ -394,7 +399,9 @@ def get_cooling_advisory(
     clean_city = _clean_text(city_name, 160, "Target City")
     sanitized = _sanitize_advisory_data(data)
 
-    key_candidates = settings.gemini_api_keys()
+    key_candidates = get_effective_gemini_keys()
+    primary_model, fallback_model = get_effective_gemini_models()
+    is_request_override = has_request_gemini_overrides()
     secret_values = [k for _, k in key_candidates]
     mode_tag = "gemini_ai" if key_candidates else "rule_based_fallback"
     namespace = "advisory" if trusted_server_data else "advisory_custom"
@@ -402,8 +409,8 @@ def get_cooling_advisory(
         "advisory_v3",
         clean_city.lower(),
         mode_tag,
-        settings.gemini_model,
-        settings.gemini_fallback_model,
+        primary_model,
+        fallback_model,
         sanitized,
     )
 
@@ -424,9 +431,9 @@ def get_cooling_advisory(
         return result
 
     prompt = f"--- CITY TELEMETRY ---\n{_build_prompt(clean_city, sanitized)}"
-    models_to_try = [settings.gemini_model]
-    if settings.gemini_fallback_model and settings.gemini_fallback_model not in models_to_try:
-        models_to_try.append(settings.gemini_fallback_model)
+    models_to_try = [primary_model]
+    if fallback_model and fallback_model not in models_to_try:
+        models_to_try.append(fallback_model)
 
     last_err: Optional[Exception] = None
 
@@ -457,10 +464,11 @@ def get_cooling_advisory(
                 else:
                     raise RuntimeError("Empty Gemini response")
 
-                with _gemini_state_lock:
-                    _last_key_slot = key_slot
-                    _last_model = model_name
-                    _last_error = None
+                if not is_request_override:
+                    with _gemini_state_lock:
+                        _last_key_slot = key_slot
+                        _last_model = model_name
+                        _last_error = None
 
                 result = {
                     "city": clean_city,
@@ -485,8 +493,9 @@ def get_cooling_advisory(
 
     # Do NOT cache transient runtime Gemini errors so subsequent calls recover cleanly.
     redacted_last = redact_secrets(last_err, *secret_values)
-    with _gemini_state_lock:
-        _last_error = redacted_last
+    if not is_request_override:
+        with _gemini_state_lock:
+            _last_error = redacted_last
     logger.warning(
         "All Gemini keys/models failed (%s); returning deterministic rule-based advisory",
         redacted_last,
